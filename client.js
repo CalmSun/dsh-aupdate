@@ -143,6 +143,8 @@ window.__ModuleLoader__.load({
         lagTitle: '镜像落后',
         lagNote: '{n} 个插件的镜像还没同步，官方源已经有新版本',
         blockedNote: '{n} 个版本在这台 DSH 上装不了',
+        vanishedNote: '包被卸掉了（装前有、装后没了）；已自动恢复到原版本',
+        vanishedBroken: '包被卸掉了且没能恢复，需要手动重装',
         versionsTab: '版本管理',
         starPrompt: '顺手留颗 Star，作者能高兴一整天',
         starCta: '行，给你一颗 Star',
@@ -349,6 +351,8 @@ window.__ModuleLoader__.load({
         lagTitle: 'Mirror behind',
         lagNote: '{n} plugin(s) not synced to the mirror yet; upstream already has newer',
         blockedNote: '{n} version(s) cannot be installed on this DSH',
+        vanishedNote: 'A package vanished (present before, gone after); restored to the previous version',
+        vanishedBroken: 'A package vanished and could not be restored; reinstall it manually',
         versionsTab: 'Versions',
         starPrompt: 'Leave a star — the author will beam all day',
         starCta: 'Give a star',
@@ -1787,6 +1791,17 @@ window.__ModuleLoader__.load({
               status !== '' ? h('span', { className: badgeClass(last?.status) }, status) : null,
             )
           : null,
+        // 「包被卸掉了」比普通失败严重：单独一句红字，说明是自动恢复了还是需要手动重装。
+        (() => {
+          const rows = Array.isArray(last?.blocked) ? last.blocked : []
+          const vanished = rows.filter((row) => row.from === 'restored' || row.from === 'broken')
+          if (vanished.length === 0) return null
+          const broken = vanished.some((row) => row.from === 'broken')
+          return h('p', { className: S.err },
+            (broken ? T.vanishedBroken : T.vanishedNote) + ' · ' +
+            vanished.map((row) => row.name + '@' + (row.target ?? '?')).join('，'),
+          )
+        })(),
         updates.length > 0
           ? h('div', { className: S.scrollList },
               updates.map((row, index) => h('div', { key: row.name + ':' + index, className: 'dsh-au-line' },

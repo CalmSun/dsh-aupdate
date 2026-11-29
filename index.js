@@ -218,7 +218,11 @@ function makeLogTemplates(lang) {
     routeReadyNoScope: (prefix) => (zh ? `设置接口已就绪（没有 effect 作用域）：${prefix}` : `Settings route ready (no effect scope): ${prefix}`),
     routeRegisterFailed: (msg) => (zh ? `无法注册设置接口：${msg}` : `Could not register the settings route: ${msg}`),
     routeRegisterThrew: (msg) => (zh ? `注册设置接口时抛错：${msg}` : `Route registration threw: ${msg}`),
-    webServerMissing: () => (zh ? '没有 webServer 服务，设置页会显示不可用' : 'No webServer service; the settings page will report it'),
+    // 这条只在「第一次没抢到」时写：webServer 往往比插件晚就绪，下一句
+    // routeReady 才是结论。措辞必须说清它是等待，不是失败。
+    webServerMissing: () => (zh
+      ? 'webServer 还没就绪，等它起来再挂设置接口（不是错误）'
+      : 'webServer is not ready yet; will register the settings route once it is (not an error)'),
     toolScopeEnded: (msg) => (zh ? `工具作用域已结束：${msg}` : `Tool scope ended: ${msg}`),
     disabledBySettings: () => (zh ? '设置里已关闭自动更新，定时器待命' : 'Auto-update is off in settings; scheduler parked'),
     disabledByConfig: () => (zh ? '配置里已关闭自动更新，定时器待命，设置页仍然可用' : 'Auto-update is off in config; scheduler parked, settings page stays live'),
@@ -247,6 +251,18 @@ function makeLogTemplates(lang) {
     switching: (name, from, to) => (zh
       ? '切换版本：' + name + ' ' + from + ' → ' + to
       : 'Switching: ' + name + ' ' + from + ' → ' + to),
+    vanishedBlocked: (name, restored) => (zh
+      ? name + ' 被卸掉了：' + (restored ? '已恢复到原版本' : '没能恢复，需要手动重装')
+      : name + ' vanished: ' + (restored ? 'restored to the previous version' : 'could not restore it; reinstall manually')),
+    skippedBusy: (name) => (zh
+      ? name + ' 的目录被占用，这一轮跳过'
+      : name + ' directory is busy; skipped this cycle'),
+    installSkippedBusy: (name, detail) => (zh
+      ? name + ' 的目录被别的进程占着，这一轮跳过：' + detail
+      : name + ' directory is held by another process; skipping this cycle: ' + detail),
+    packageVanished: (name, before, restored, detail) => (zh
+      ? name + ' 被卸掉了（装前 ' + before + '），' + (restored ? '已恢复到 ' + before : '恢复失败：' + detail)
+      : name + ' vanished (was ' + before + '), ' + (restored ? 'restored to ' + before : 'restore failed: ' + detail)),
     switched: (name, from, to) => (zh
       ? '已切换：' + name + ' ' + from + ' → ' + to
       : 'Switched: ' + name + ' ' + from + ' → ' + to),
@@ -307,6 +323,9 @@ function makeReasonTemplates(lang) {
       : `${listOf(reasons, sep)} — not installing this cycle`),
     noCli: () => (zh ? '找不到 dsh 命令行入口，无法安装' : 'dsh CLI entry not found; cannot install'),
     noneInstalled: () => (zh ? '一个包都没装成' : 'No package installed successfully'),
+    vanishedRestored: (name) => (zh ? name + ' 装失败但已恢复到原版本' : name + ' failed to install but was restored'),
+    vanishedBroken: (name) => (zh ? name + ' 已被卸掉且没能恢复，需要手动重装' : name + ' vanished and could not be restored; reinstall it manually'),
+    skippedBusy: (n) => (zh ? n + ' 个包的目录被占用，本轮跳过' : n + ' package directory held by another process; skipped'),
     installedRestart: (n) => (zh ? `已安装 ${n} 个，待重启` : `Installed ${n}; restart pending`),
     installedNoHot: (n) => (zh ? `已安装 ${n} 个，未热生效` : `Installed ${n}; not applied in place`),
     installedWith: (n, reason) => (zh ? `已安装 ${n} 个；${reason}` : `Installed ${n}; ${reason}`),
@@ -1717,7 +1736,30 @@ function runOnce(command, args, options) {
   })
 }
 
+/**
+ * 装之前先摸一下目标目录能不能读。
+ *
+ * Windows 上 EPERM 多半是别的进程（DSH 自己、杀软、索引器）还持有那个目录的句柄。
+ * 这时候去装，pnpm 会先把旧目录删掉、再 import 失败——包就这么没了。
+ * 读不了就别动它：跳过这一轮，下一轮再试，比把包装坏好得多。
+ */
+function canTouch(profileDir, pkgName) {
+  const dir = join(profileDir, 'node_modules', ...pkgName.split('/'))
+  try {
+    if (!existsSync(dir)) return { ok: true }
+    readdirSync(dir)
+    return { ok: true }
+  } catch (error) {
+    return { ok: false, detail: oneLine(error?.message ?? error, 200) }
+  }
+}
+
 async function installOne(runner, profileName, profileDir, pkgName, version, registry = '') {
+  const probe = canTouch(profileDir, pkgName)
+  if (!probe.ok) {
+    writeLog('installSkippedBusy', [pkgName, probe.detail])
+    return { name: pkgName, version, ok: false, busy: true, detail: oneLine('目录被占用，跳过：' + probe.detail, 400) }
+  }
   const args = [...runner.prefix, 'plugin', '--profile', profileName, 'add', pkgName + '@' + version]
   // 选了安装源就让 pnpm 也走这个源：npm_config_registry 是 pnpm 也认的变量，
   // 只作用于这个子进程，不动 profile 的 .npmrc，也不动 pnpm 自己的配置。
@@ -1730,18 +1772,88 @@ async function installOne(runner, profileName, profileDir, pkgName, version, reg
     timeoutMs: INSTALL_TIMEOUT_MS,
   })
   const tail = String(result.output ?? '').trim().split('\n').slice(-4).join(' / ')
-  if (!result.ok) return { name: pkgName, version, ok: false, detail: oneLine(tail, 600) }
+  // 装前记下磁盘上是什么：pnpm 换版本时是「先删旧目录、再 import 新的」，
+  // 一旦 import 被 EPERM 之类打断，旧版就没了、新版也没落盘——包整个消失。
+  // 只看「命令成功与否」看不出这种半装状态，所以前后各读一次。
+  versionCache.delete(join(profileDir, 'node_modules', pkgName, 'package.json'))
+  const before = installedVersion(profileDir, pkgName, null)
+  if (!result.ok) {
+    versionCache.delete(join(profileDir, 'node_modules', pkgName, 'package.json'))
+    const after = installedVersion(profileDir, pkgName, null)
+    // 装前有、装后没了 = 包被卸掉了。这是比「装失败」严重得多的状态：
+    // profile 的 package.json 还写着它，DSH 启动时会报 bundle 解析失败。
+    if (before !== null && after === null) {
+      const restored = await restorePackage(runner, profileName, profileDir, pkgName, before, registry)
+      writeLog('packageVanished', [pkgName, before, restored.ok === true, restored.detail ?? ''])
+      return {
+        name: pkgName,
+        version,
+        ok: false,
+        vanished: true,
+        restored: restored.ok === true,
+        detail: oneLine(
+          '包被卸掉了（装前 ' + before + '，装后读不到）；' +
+          (restored.ok === true ? '已恢复到 ' + before : '恢复也失败：' + (restored.detail ?? '')) +
+          '；' + tail,
+          600,
+        ),
+      }
+    }
+    return { name: pkgName, version, ok: false, detail: oneLine(tail, 600) }
+  }
   // 命令返回 0 不等于装上了：pnpm 可能只是「已是最新」什么也没做。
   // 回读磁盘上的真实版本，才能说这一条到底成没成。
   versionCache.delete(join(profileDir, 'node_modules', pkgName, 'package.json'))
   const onDisk = installedVersion(profileDir, pkgName, null)
   if (onDisk === version) return { name: pkgName, version, ok: true, detail: oneLine(tail, 600) }
+  // 命令说成功、磁盘上却什么都没有：同样算消失，按旧版本救回来。
+  if (before !== null && onDisk === null) {
+    const restored = await restorePackage(runner, profileName, profileDir, pkgName, before, registry)
+    writeLog('packageVanished', [pkgName, before, restored.ok === true, restored.detail ?? ''])
+    return {
+      name: pkgName,
+      version,
+      ok: false,
+      vanished: true,
+      restored: restored.ok === true,
+      detail: oneLine(
+        '装上去了但磁盘上读不到；' +
+        (restored.ok === true ? '已恢复到 ' + before : '恢复也失败：' + (restored.detail ?? '')) +
+        '；' + tail,
+        600,
+      ),
+    }
+  }
   return {
     name: pkgName,
     version,
     ok: false,
     detail: oneLine('装上去了但磁盘上是 ' + (onDisk ?? '读不到') + '；' + tail, 600),
   }
+}
+
+/**
+ * 把某个包按指定版本装回来。
+ *
+ * 只做一件事：再跑一次 add pkg@version，然后回读磁盘确认。调用它的场合都是
+ * 「包已经不在盘上了」，所以这里不判断 before 是否等于目标版本，也不写历史——
+ * 它是一次修复，不是一次升级。
+ */
+async function restorePackage(runner, profileName, profileDir, pkgName, version, registry = '') {
+  const args = [...runner.prefix, 'plugin', '--profile', profileName, 'add', pkgName + '@' + version]
+  const env = { ...runner.env, CI: '1' }
+  if (registry !== '') env.npm_config_registry = registry
+  const result = await runOnce(runner.command, args, {
+    cwd: profileDir,
+    env,
+    shell: runner.shell === true,
+    timeoutMs: INSTALL_TIMEOUT_MS,
+  })
+  const tail = String(result.output ?? '').trim().split('\n').slice(-4).join(' / ')
+  versionCache.delete(join(profileDir, 'node_modules', pkgName, 'package.json'))
+  const onDisk = installedVersion(profileDir, pkgName, null)
+  if (result.ok && onDisk === version) return { ok: true, detail: oneLine(tail, 400) }
+  return { ok: false, detail: oneLine('磁盘上是 ' + (onDisk ?? '读不到') + '；' + tail, 400) }
 }
 function transactionContext(service) {
   try {
@@ -2157,6 +2269,9 @@ async function runCycle(mode, ctxRef, options = {}) {
     updates: [],
     skipped: [],
     installed: [],
+    // 镜像落后 / 兼容性拦下：声明在字面量里，push 时不会碰到 undefined。
+    lagged: [],
+    blocked: [],
     reload: null,
     reason: '',
     snapshot: '',
@@ -2358,6 +2473,25 @@ async function applyUpdates(ctxRef, report, settings, runner, profileDir, profil
           profile: profileName,
           rolledBack: false,
         })
+      } else if (outcome.vanished === true) {
+        // 包被卸掉了：这是最严重的一类失败，抑制没有意义（抑制的是「这个版本装不上」，
+        // 而这里的问题是本该在盘上的包没了）。已恢复就照常记录，没恢复就标出来。
+        writeLog('vanishedBlocked', [update.name, outcome.restored === true])
+        report.blocked.push({
+          name: update.name,
+          target: update.target,
+          need: '',
+          dsh: '',
+          from: outcome.restored === true ? 'restored' : 'broken',
+        })
+        if (outcome.restored !== true) {
+          report.status = 'failed'
+          report.reason = { code: 'vanishedBroken', args: [update.name] }
+        }
+      } else if (outcome.busy === true) {
+        // 目录被别的进程占着：这一轮跳过，不记失败（记了会白白抑制一整个版本）。
+        writeLog('skippedBusy', [update.name])
+        report.skipped.push({ name: update.name, current: update.current, target: update.target, why: { code: 'skippedBusy', args: [1] } })
       } else {
         // 记下失败，下一轮跳过这个版本，而不是每轮都撞一次同样的墙。
         noteFailure(update.name, update.target)
