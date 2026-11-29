@@ -1,6 +1,23 @@
+<img src="assets/icon-180.png" width="88" align="right" alt="dsh-aupdate" />
+
 # dsh-aupdate
 
-定时检查已装插件的 npm 新版本，串行安装、就地生效，不重启 DSH。带一个设置页：能改策略、看更新记录、把装坏的版本退回去。
+定时检查已装插件的 npm 新版本，串行安装、就地生效，不重启 DSH。插件页「版本管理」能看到每个插件的全部版本并切换，装坏了能退回去。
+
+<br clear="right" />
+
+## 界面
+
+「插件」页顶栏的**版本管理**是主界面：工具条（检查并安装 / 一键升级 / 升级选中 / 注册表 / 复制诊断 / 设置）、
+四格现状数字（上次检查、可升级、已更新、需处理）、插件列表、更新记录、运行日志、关于。
+
+| 版本管理 | 设置（只放参数） |
+| --- | --- |
+| ![版本管理](assets/screenshot-1-versions.png) | ![设置](assets/screenshot-2-settings.png) |
+
+| 勾选不自动更新的包 | 更新记录与运行日志 |
+| --- | --- |
+| ![不自动更新的包](assets/screenshot-3-exclude.png) | ![记录与日志](assets/screenshot-4-history-log.png) |
 
 ## 安装
 
