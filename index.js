@@ -53,6 +53,10 @@ const LOCK_STALE_MS = 30 * 60 * 1000
 // 所以只能依赖函数声明（readLastRun/readJson 都提升），不能依赖下面的 const。
 let lastRun = readLastRun()
 let running = null
+// 「被让开」这条日志的节流状态：同一个原因短时间内只写一次。
+const GATE_LOG_INTERVAL_MS = 10 * 60 * 1000
+let lastGateStamp = ''
+let lastGateAt = 0
 
 /**
  * 正在进行的这一轮的进度。
@@ -218,6 +222,9 @@ function makeLogTemplates(lang) {
     routeReadyNoScope: (prefix) => (zh ? `设置接口已就绪（没有 effect 作用域）：${prefix}` : `Settings route ready (no effect scope): ${prefix}`),
     routeRegisterFailed: (msg) => (zh ? `无法注册设置接口：${msg}` : `Could not register the settings route: ${msg}`),
     routeRegisterThrew: (msg) => (zh ? `注册设置接口时抛错：${msg}` : `Route registration threw: ${msg}`),
+    routeAlreadyMounted: (prefix) => (zh
+      ? `设置接口 ${prefix} 已由上一个实例挂上，直接复用（不是错误）`
+      : `Settings route ${prefix} is already mounted by a previous instance; reusing it (not an error)`),
     // 这条只在「第一次没抢到」时写：webServer 往往比插件晚就绪，下一句
     // routeReady 才是结论。措辞必须说清它是等待，不是失败。
     webServerMissing: () => (zh
@@ -1525,7 +1532,13 @@ async function switchVersion(ctxRef, pkgName, version) {
     // 换代码失败 = 这一版在这台宿主上加载不起来（常见于该版本声明的包名和现在的不一致）。
     // 这时候不能报「已切换」：盘上是新版本、内存里是坏的，用户看到的是一个不工作的插件。
     // 自动退回原来的版本，让现场至少和切换前一样。
-    if (reload !== null && reload.status === 'failed') {
+    // 三种都算「换代码没成功」：
+    //  failed  —— 抛错
+    //  blocked —— 宿主有 warning（例如某个 entry 没激活），插件处于半加载
+    //  restart —— 宿主明说这次改动要重启才生效
+    // 只看 failed 会漏掉 blocked：盘上是新版本、内存里是坏的，而界面还报「已切换」。
+    const applyFailed = reload !== null && (reload.status === 'failed' || reload.status === 'blocked')
+    if (applyFailed) {
       writeLog('switchApplyFailed', [pkgName, version, current ?? '?', reload.reason ?? ''])
       if (current !== null && current !== version) {
         const back = await restorePackage(runner, profileName, profileDir, pkgName, current, settings.registry)
@@ -2335,8 +2348,11 @@ async function runCycle(mode, ctxRef, options = {}) {
     const profileName = basename(profileDir)
     let deps = dependencyList(profileDir, settings.exclude)
     // 只跑选中的那些：版本管理页的「升级选中」用它，别为了几个包重查整轮。
+    // 选了子集时仍要报「这个 profile 一共有多少个插件」：日志里出现
+    // 「检查 1 个插件」会让人以为插件变少了，其实是这一轮只看了选中的那个。
+    const totalDeps = deps.length
     if (only.length > 0) deps = deps.filter((dep) => only.includes(dep.name))
-    report.checked = deps.length
+    report.checked = totalDeps
     if (deps.length === 0) {
       report.reason = { code: 'noDeps' }
       return report
@@ -2433,9 +2449,20 @@ async function runCycle(mode, ctxRef, options = {}) {
       if (why.length > 0) {
         report.status = 'blocked'
         report.reason = { code: 'gated', args: [why] }
-        writeLog('skipInstall', [why])
+        // 同一个原因在短时间内重复出现时只写一条：界面上「上一轮」本来就是覆盖写的，
+        // 而日志会被刷成几十行一样的内容（实测 9 秒内 18 次）。
+        // 只有原因变化、或距上次记录超过 10 分钟才再写一条。
+        const stamp = JSON.stringify(why)
+        const nowMs = Date.now()
+        if (stamp !== lastGateStamp || nowMs - lastGateAt > GATE_LOG_INTERVAL_MS) {
+          lastGateStamp = stamp
+          lastGateAt = nowMs
+          writeLog('skipInstall', [why])
+        }
         return report
       }
+      // 放行了就清掉记忆，下次再被挡住时能立刻看到一条新的。
+      lastGateStamp = ''
     }
     const runner = cliRunner()
     if (runner === null) {
@@ -3121,7 +3148,11 @@ export function apply(ctx, config) {
   // 路由和工具是同一类问题：apply 执行时 webServer 可能还没就绪，
   // 一次性取服务会静默失败且永不重试。同样放进动态 inject 作用域里重放。
   let routeService = null
+  // 注册成功过就再也不注册：宿主对同一个 prefix 第二次注册会抛
+  // "duplicate prefix route"，而那正是热重载后两个实例并存时发生的事。
+  let routeDone = false
   const offerRoutes = (scope) => {
+    if (routeDone) return
     try {
       const webServer = serviceOf(scope, 'webServer')
       if (webServer === null || typeof webServer.register !== 'function') {
@@ -3130,9 +3161,20 @@ export function apply(ctx, config) {
       }
       if (routeService === webServer) return
       const ok = registerRoutes(scope, ctxRef)
-      if (ok) routeService = webServer
+      if (ok) {
+        routeService = webServer
+        routeDone = true
+      }
     } catch (error) {
-      writeLog('routeRegisterThrew', [oneLine(error?.message ?? error, 300)])
+      // 已经有人挂上了同一个 prefix（多半是上一个实例还没卸干净）：这不是故障，
+      // 复用那条路由即可，别再往日志里写一条看起来像错误的行。
+      const text = oneLine(error?.message ?? error, 300)
+      if (/duplicate prefix route/iu.test(text)) {
+        routeDone = true
+        writeLog('routeAlreadyMounted', [ROUTE_PREFIX])
+        return
+      }
+      writeLog('routeRegisterThrew', [text])
     }
   }
   const inject = propOf(ctx, 'inject')
