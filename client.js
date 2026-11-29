@@ -167,6 +167,7 @@ window.__ModuleLoader__.load({
         versionsDone: '已切到 {v}',
         versionsNoop: '已经是这一版',
         versionsFail: '切换失败',
+        versionsReverted: '这一版加载不起来，已退回原版本',
         versionsTotal: '共 {n} 个版本',
         versionsCheckInstall: '检查并安装',
         versionsCheckOnly: '只检查',
@@ -375,6 +376,7 @@ window.__ModuleLoader__.load({
         versionsDone: 'Switched to {v}',
         versionsNoop: 'Already on this version',
         versionsFail: 'Switch failed',
+        versionsReverted: 'This version would not load; reverted to the previous one',
         versionsTotal: '{n} versions',
         versionsCheckInstall: 'Check and install',
         versionsCheckOnly: 'Check only',
@@ -2025,7 +2027,10 @@ window.__ModuleLoader__.load({
             return next
           })
         } else {
-          setHint(T.versionsFail + ' · ' + (payload?.reason || payload?.detail || ''))
+          // 切换失败可能是「加载不起来、已自动退回原版本」：这时候盘上已经是旧版本了，
+          // 不能只说「切换失败」让人以为还停在新版本上。
+          setHint((payload?.reverted === true ? T.versionsReverted : T.versionsFail) +
+            ' · ' + (payload?.reason || payload?.detail || ''))
         }
         setBusy('')
         await reload()

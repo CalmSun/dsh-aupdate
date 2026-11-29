@@ -251,6 +251,15 @@ function makeLogTemplates(lang) {
     switching: (name, from, to) => (zh
       ? '切换版本：' + name + ' ' + from + ' → ' + to
       : 'Switching: ' + name + ' ' + from + ' → ' + to),
+    switchApplyFailed: (name, version, back, detail) => (zh
+      ? name + ' ' + version + ' 加载不起来（' + detail + '），退回 ' + back
+      : name + ' ' + version + ' would not load (' + detail + '); reverting to ' + back),
+    switchReverted: (name, version, back) => (zh
+      ? name + ' 已退回 ' + back + '（' + version + ' 加载失败）'
+      : name + ' reverted to ' + back + ' (' + version + ' failed to load)'),
+    switchRevertFailed: (name, back, detail) => (zh
+      ? name + ' 退回 ' + back + ' 也失败：' + detail
+      : name + ' could not be reverted to ' + back + ': ' + detail),
     vanishedBlocked: (name, restored) => (zh
       ? name + ' 被卸掉了：' + (restored ? '已恢复到原版本' : '没能恢复，需要手动重装')
       : name + ' vanished: ' + (restored ? 'restored to the previous version' : 'could not restore it; reinstall manually')),
@@ -323,6 +332,15 @@ function makeReasonTemplates(lang) {
       : `${listOf(reasons, sep)} — not installing this cycle`),
     noCli: () => (zh ? '找不到 dsh 命令行入口，无法安装' : 'dsh CLI entry not found; cannot install'),
     noneInstalled: () => (zh ? '一个包都没装成' : 'No package installed successfully'),
+    switchApplyFailed: (detail) => (zh
+      ? '这一版加载不起来，已退回原版本：' + detail
+      : 'This version would not load; reverted to the previous one: ' + detail),
+    switchReverted: (version, back) => (zh
+      ? version + ' 加载失败，已退回 ' + back
+      : version + ' failed to load; reverted to ' + back),
+    switchRevertFailed: (version, detail) => (zh
+      ? version + ' 加载失败，退回也失败：' + detail
+      : version + ' failed to load and could not be reverted: ' + detail),
     vanishedRestored: (name) => (zh ? name + ' 装失败但已恢复到原版本' : name + ' failed to install but was restored'),
     vanishedBroken: (name) => (zh ? name + ' 已被卸掉且没能恢复，需要手动重装' : name + ' vanished and could not be restored; reinstall it manually'),
     skippedBusy: (n) => (zh ? n + ' 个包的目录被占用，本轮跳过' : n + ' package directory held by another process; skipped'),
@@ -1498,13 +1516,49 @@ async function switchVersion(ctxRef, pkgName, version) {
       profile: profileName,
       rolledBack: false,
     })
-    writeLog('switched', [pkgName, current ?? '?', version])
     // 切完就地换代码：和回滚同一条路径（requiredBefore 传空），不重启就能用上。
     let reload = null
     if (settings.hotReload) {
       reload = await hotApply(ctxRef.ctx, [])
       writeLog('reloaded', [reload?.status ?? 'none', reload?.reason ?? ''])
     }
+    // 换代码失败 = 这一版在这台宿主上加载不起来（常见于该版本声明的包名和现在的不一致）。
+    // 这时候不能报「已切换」：盘上是新版本、内存里是坏的，用户看到的是一个不工作的插件。
+    // 自动退回原来的版本，让现场至少和切换前一样。
+    if (reload !== null && reload.status === 'failed') {
+      writeLog('switchApplyFailed', [pkgName, version, current ?? '?', reload.reason ?? ''])
+      if (current !== null && current !== version) {
+        const back = await restorePackage(runner, profileName, profileDir, pkgName, current, settings.registry)
+        if (back.ok) {
+          // 历史里记一条回退，别让「更新记录」显示成成功切换。
+          appendHistory({
+            at: new Date().toISOString(),
+            name: pkgName,
+            from: version,
+            to: current,
+            tag: '',
+            profile: profileName,
+            rolledBack: true,
+          })
+          await hotApply(ctxRef.ctx, [])
+          writeLog('switchReverted', [pkgName, version, current])
+        } else {
+          writeLog('switchRevertFailed', [pkgName, current, back.detail ?? ''])
+        }
+        return {
+          ok: false,
+          reverted: back.ok === true,
+          from: current,
+          to: version,
+          detail: outcome.detail ?? '',
+          reason: back.ok === true
+            ? { code: 'switchReverted', args: [version, current] }
+            : { code: 'switchRevertFailed', args: [version, back.detail ?? ''] },
+        }
+      }
+      return { ok: false, from: current, to: version, detail: outcome.detail ?? '', reason: { code: 'switchApplyFailed', args: [reload.reason ?? ''] } }
+    }
+    writeLog('switched', [pkgName, current ?? '?', version])
     return { ok: true, from: current, to: version, detail: outcome.detail ?? '', reload: reload?.status ?? 'off' }
   } finally {
     switching = null
