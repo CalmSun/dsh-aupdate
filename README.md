@@ -19,6 +19,8 @@
 | --- | --- |
 | ![不自动更新的包](assets/screenshot-3-exclude.png) | ![记录与日志](assets/screenshot-4-history-log.png) |
 
+完整变更记录见 [CHANGELOG.md](CHANGELOG.md)，每个 GitHub Release 的说明与之一致。
+
 ## 安装
 
 插件页 → 安装 → 填 GitHub 地址：

@@ -1,0 +1,316 @@
+# 更新日志
+
+本文件记录每个版本的变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
+版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
+
+每个 GitHub Release 的说明与此处对应，内容均来自实际提交。
+
+## [0.8.12] — 2026-11-29
+
+### 新增
+- 展示素材：`assets/icon.png`(512)、`assets/icon-180.png`(180) 与四张 1400 宽截图
+- 仓库根 `screenshots.json`，供插件市场按 App Store 方式展示截图（1–8 条，路径相对该文件）
+- README 顶部图标与「界面」小节四张截图的表格
+
+### 变更
+- `package.json` 的 `files` 增加 `screenshots.json` 与 `assets`
+- 描述字段更新：原文还写着「在设置→插件更新里有独立一页」，该页在 0.8.3 已撤
+
+## [0.8.11] — 2026-11-29
+
+### 新增
+- 记住「这一版在这台宿主上加载不起来」的版本（`load!` 前缀，与装失败的记录分开）
+- 切换入口直接拒绝已知坏版本；版本列表把那些行标红「加载失败过」并禁用按钮
+
+### 修复
+- 回退后虽然又跑了一次热加载，但没记结果，日志看不出「现在好了没有」
+
+## [0.8.10] — 2026-11-29
+
+### 修复
+- **把 `blocked` 当成换代码失败**：0.8.9 只判 `failed`，而宿主带 warning 时返回 `blocked`，
+  于是盘上是坏版本、界面却报「已切换」
+- **重复挂载路由**：热重载后两个实例并存时第二次注册抛 `duplicate prefix route`，
+  现在只挂一次，命中重复时复用并记一条「不是错误」
+- **日志风暴**：会话在写导致每几百毫秒一轮，同一原因 9 秒写 18 条；现在同一原因 10 分钟内只写一条
+- **包数误报**：用「升级选中」跑子集时报「检查 1 个插件」，现在报 profile 全部依赖数
+
+## [0.8.9] — 2026-11-29
+
+### 修复
+- 切换版本后热加载失败，不再报「已切换」：自动退回原版本、写一条 `rolledBack` 历史、
+  再热加载一次，并返回「这一版加载不起来，已退回 X」
+
+## [0.8.8] — 2026-11-29
+
+### 新增
+- **装前探测**：目标目录读不了（Windows 上常见 `EPERM`）就跳过这一轮，不记失败、不抑制
+- **装后复查**：装前有、装后读不到 → 判定 `vanished`，按原版本自动恢复
+- 恢复失败时在「现状」卡片用红字提示「包被卸掉了且没能恢复，需要手动重装」
+
+### 修复
+- 「webServer 还没就绪」不再写成「设置页会显示不可用」——那是等待，不是故障
+- `report` 字面量补 `lagged`/`blocked` 初始化，避免 push 到 undefined
+
+## [0.8.7] — 2026-11-27
+
+### 变更
+- 工具条移到「现状」卡片上方（先给操作，再看数据）
+- Star 条跳转改为仓库首页
+- 运行日志高度与更新记录一致（200px）
+- 内嵌设置卡底部增加「收起设置」按钮
+
+## [0.8.6] — 2026-11-27
+
+### 变更
+- **版本管理页成为主界面**：工具条 → 现状 → 插件列表 → 更新记录 → 运行日志 → 关于 → Star 条
+- 设置卡只留参数调节，观测类内容全部搬到版本管理页
+- 「关于」改两列键值布局；删掉「点个星」（Star 条在页面最底部）
+
+### 移除
+- 设置卡里的「上一次」「更新记录」「运行日志」「关于」，以及随之无用的
+  `fire`、`doRollback`、进度轮询与六个 state（客户端 2343 → 2278 行）
+
+## [0.8.5] — 2026-11-27
+
+### 修复
+- **开着自动安装，点「检查更新」却不装**：按钮固定发 `check`，而 `check` 一律只查不装
+  - 主按钮语义跟随设置：开 → 「检查并安装」，关 → 「只检查」
+  - 「一键升级」带 `force`，不再被「自动安装」开关挡住（那个开关管定时轮次，不管人手按的按钮）
+- 未开自动安装时，可更新插件排到列表最上方
+
+## [0.8.4] — 2026-11-27
+
+### 修复
+- **`registryMode` / `registryUrl` 保存后被静默丢弃**：`writeOverrides` 末尾兜底只认布尔，
+  字符串键必须有专门分支。表现为接口回 200、日志记了 `settingsChanged`，但设置文件里没有这个键，
+  界面又弹回默认值（0.7.5 起「安装源」实际从未生效）
+- 写盘前统计「传了但一个都没落下」的键，记一条 `settingsDropped`
+- 客户端保存后比对服务端快照与提交值，没存下来的显示「这些没存下来：…」而不是「已保存」
+
+## [0.8.3] — 2026-11-27
+
+### 变更
+- 取消「显示位置」四个开关（连同 localStorage 镜像与改开关后自动重载）
+- 不再注册 `settings.section`：「设置 → 插件更新」不再单独占一页
+- 新增一次性「设置页搬家」提示（`localStorage` 去重，22 秒自动消失）
+
+### 重构
+- 通知卡抽成通用 `showNotice({badge,title,body,rows,more,dismissLabel,ms})`
+
+### 修复
+- 更新提醒原先「先标记再弹」，若那一刻已有卡片在显示，这一轮提醒会被吞掉；改为真的弹出来才标记
+
+## [0.8.2] — 2026-11-27
+
+### 修复
+- 显示开关改完后就地重载读到的是旧镜像，切换第一次看起来「没生效」
+
+## [0.8.1] — 2026-11-27
+
+### 新增
+- 版本管理页补齐：三格统计、一键升级、升级选中、检查更新（绕过缓存）、注册表面板
+  （三档预设 + 每行 5 秒预算并联测 `/-/ping` 与根地址 + 自定义源）、复制诊断
+- 设置内嵌到版本管理页
+- 四个「显示位置」开关（0.8.3 已取消）
+
+### 效率
+- 版本列表按包按需拉缩略 packument；兼容性检查只在「已决定要装」时发一次请求
+
+## [0.8.0] — 2026-11-27
+
+> 与 [0.7.5](#075--2026-11-27) 代码完全相同：0.8.0 先发布，0.7.5 随后以同一份代码重发，现已弃用。
+
+### 新增（0.8.0 与 0.7.5 相同）
+
+### 新增
+- **插件页「版本管理」标签**：列每个已装插件的全部已发布版本，点一下切过去
+- **安装源**：跟随 pnpm / 官方源 / 大陆镜像 / 自定义
+- **装前 DSH 兼容性预检**：按 `engines.dsh`（没有才看 `@deepseek-ai/dsh*` peer）
+- **镜像落后标记**：用镜像时顺手比官方源，落后的写进「上一次」
+
+## [0.7.5] — 2026-11-27
+
+> 与 [0.8.0](#080--2026-11-27) 代码完全相同（0.8.0 先发布，0.7.5 随后重发）。**此版本已弃用**，请安装 latest。
+
+## [0.7.4] — 2026-11-26
+
+### 变更
+- 「上一次」时间改为 `26/11/26 12:38`（两位年/月/日 + 时:分，本地时区）
+- 「可更新」改为「已更新」，并且**只在真的装成后才说**（读 `installed`，剔掉带 `!failed` 的条目）
+- 通知卡照 `dsh-cost-meter` 的峰/谷提醒重做：圆点徽标 + 标题行 + 正文 + 可滚动清单 + 右对齐主按钮
+
+## [0.7.3] — 2026-11-26
+
+### 变更
+- 版面照 `dsh-cost-meter` 的设置页重做：分区卡片、小号分区标题、两级按钮、四色状态徽标
+- 颜色与边框全部改走 `--dsw-alias-*` 主题变量，亮/暗色都对
+
+### 效率
+- 111 处内联 `style` 改为一次性注入的样式表 + `dsh-au-` 前缀类名
+  （内联样式没有 hover/focus，且每次渲染重建几十个对象）
+
+## [0.7.2] — 2026-11-25
+
+### 修复
+- 信息栏重复提示：`reason` 与状态词被拼成一句，与卡片里的原因逐字重复
+- 英文状态词（`done`）泄漏到界面
+
+## [0.7.1] — 2026-11-25
+
+### 新增
+- 设置页新增「关于 aupdate」信息组（版本、更新日志、源码仓库、反馈问题、点个星、分享）
+
+## [0.7.0] — 2026-11-24
+
+### 修复
+- **进度只在手动点击时显示**：轮询写在 `fire()` 里，而更新多由定时器自动触发，自动轮次不读进度。
+  改为常驻 3 秒轮询，界面据此显示「正在安装第 N/M 个」
+
+## [0.6.9] — 2026-11-24
+
+### 新增
+- 安装进度实时显示与慢装超时提示
+
+## [0.6.8] — 2026-11-24
+
+### 修复
+- 更新提醒显示 `undefined ? → ?`：后端存句子、前端读对象。改为结构化 `{name, from, to}`，两代格式都兼容
+
+## [0.6.7] — 2026-11-24
+
+### 新增
+- 定期清理更新记录与运行日志，保留期限可选（默认 3 天）；回滚记录与其对应的更新一起保留
+
+## [0.6.6] — 2026-11-24
+
+### 变更
+- 「立刻检查」按钮移进「上一次」卡片
+
+## [0.6.5] — 2026-11-24
+
+### 修复
+- 切到 English 后自己跳回「跟随系统」（`load()` 依赖 `LANG`，切语言时重跑读到服务端旧值）
+
+## [0.6.4] — 2026-11-24
+
+### 变更
+- 取消保存按钮，所有设置改为立即保存（攒 350ms 合并、请求串行、失败补回队列）
+
+## [0.6.3] — 2026-11-24
+
+### 变更
+- 运行结果里的原因也做成事件码（`{code, args}`），随显示语言切换
+
+## [0.6.2] — 2026-11-24
+
+### 变更
+- 日志内容跟随显示语言切换（zh/en）
+
+## [0.6.1] — 2026-11-24
+
+### 新增
+- 设置页可选显示语言（跟随系统 / 中文 / English）
+
+## [0.6.0] — 2026-11-24
+
+### 变更
+- 取消 `allow` 白名单，只保留 `exclude`
+- 「上一次」结果持久化到磁盘，重启后不再变回「还没跑过」
+- 更新记录改为可滚动，避免记录栏把页面顶长
+- 日志中文化
+
+## [0.5.0] — 2026-11-24
+
+### 新增
+- 「不自动更新的包」改为勾选清单（从 `/state` 拿已装列表，不用手抄包名）
+- 发现可更新时在右下角弹提醒
+- 日志倒序显示（最新在最上面）
+- 「设置 → 插件更新」独立一页
+
+## [0.4.2] — 2026-11-23
+
+### 安全
+- 设置页接口接入宿主连接准入（`connection.admit` / `requestRejection`），未授权请求返回 401
+
+## [0.4.1] — 2026-11-23
+
+### 修复
+- 日志时间按本地时区显示（原先是 UTC）
+
+## [0.4.0] — 2026-11-23
+
+### 新增
+- 设置页可直接查看运行日志
+
+### 修复
+- 面板「下一轮」显示真实等待时间，不再漏掉启动后那次短期检查
+- 路由注册改为可重放，避免与 `webServer` 就绪时机赛跑
+
+## [0.3.2] — 2026-11-22
+
+### 修复
+- 卡片副标题一直为空：文案键叫 `subtitle`，代码里写成了 `T.sub`
+
+## [0.3.1] — 2026-11-22
+
+### 修复
+- 策略分支与回滚重放判断的两处 bug
+
+## [0.3.0] — 2026-11-22
+
+### 新增
+- 跨进程锁（同一 profile 同时只装一个）
+- 会话空闲探测（有子任务或会话正在写时让开）
+- 单轮安装上限
+- 动手前留快照
+
+## 0.1.0 / 0.2.0 — 2026-11-22（未发布到 npm）
+
+> 这两个版本只存在于仓库历史里，没有发布到 npm。首个公开发布版是 **0.3.0**。
+
+### 新增
+- 首个版本：定时检查 registry、串行安装、就地生效不重启
+- 更新策略（跨大版本 / 预发布）、更新记录与按包回滚
+- 四种调度模式（每 N 分钟 / 每 N 小时 / 每 N 天 / 每天固定时刻）（0.2.0）
+- 失败抑制：装失败的 `包名@版本` 一段时间内不再重试（0.2.0）
+- 更新记录去重（0.2.0）
+
+[0.8.12]: https://github.com/CalmSun/dsh-aupdate/releases/tag/v0.8.12
+[0.8.11]: https://github.com/CalmSun/dsh-aupdate/releases/tag/v0.8.11
+[0.8.10]: https://github.com/CalmSun/dsh-aupdate/releases/tag/v0.8.10
+[0.8.9]: https://github.com/CalmSun/dsh-aupdate/releases/tag/v0.8.9
+[0.8.8]: https://github.com/CalmSun/dsh-aupdate/releases/tag/v0.8.8
+[0.8.7]: https://github.com/CalmSun/dsh-aupdate/releases/tag/v0.8.7
+[0.8.6]: https://github.com/CalmSun/dsh-aupdate/releases/tag/v0.8.6
+[0.8.5]: https://github.com/CalmSun/dsh-aupdate/releases/tag/v0.8.5
+[0.8.4]: https://github.com/CalmSun/dsh-aupdate/releases/tag/v0.8.4
+[0.8.3]: https://github.com/CalmSun/dsh-aupdate/releases/tag/v0.8.3
+[0.8.2]: https://github.com/CalmSun/dsh-aupdate/releases/tag/v0.8.2
+[0.8.1]: https://github.com/CalmSun/dsh-aupdate/releases/tag/v0.8.1
+[0.8.0]: https://github.com/CalmSun/dsh-aupdate/releases/tag/v0.8.0
+[0.7.5]: https://github.com/CalmSun/dsh-aupdate/releases/tag/v0.7.5
+[0.7.4]: https://github.com/CalmSun/dsh-aupdate/releases/tag/v0.7.4
+[0.7.3]: https://github.com/CalmSun/dsh-aupdate/releases/tag/v0.7.3
+[0.7.2]: https://github.com/CalmSun/dsh-aupdate/releases/tag/v0.7.2
+[0.7.1]: https://github.com/CalmSun/dsh-aupdate/releases/tag/v0.7.1
+[0.7.0]: https://github.com/CalmSun/dsh-aupdate/releases/tag/v0.7.0
+[0.6.9]: https://github.com/CalmSun/dsh-aupdate/releases/tag/v0.6.9
+[0.6.8]: https://github.com/CalmSun/dsh-aupdate/releases/tag/v0.6.8
+[0.6.7]: https://github.com/CalmSun/dsh-aupdate/releases/tag/v0.6.7
+[0.6.6]: https://github.com/CalmSun/dsh-aupdate/releases/tag/v0.6.6
+[0.6.5]: https://github.com/CalmSun/dsh-aupdate/releases/tag/v0.6.5
+[0.6.4]: https://github.com/CalmSun/dsh-aupdate/releases/tag/v0.6.4
+[0.6.3]: https://github.com/CalmSun/dsh-aupdate/releases/tag/v0.6.3
+[0.6.2]: https://github.com/CalmSun/dsh-aupdate/releases/tag/v0.6.2
+[0.6.1]: https://github.com/CalmSun/dsh-aupdate/releases/tag/v0.6.1
+[0.6.0]: https://github.com/CalmSun/dsh-aupdate/releases/tag/v0.6.0
+[0.5.0]: https://github.com/CalmSun/dsh-aupdate/releases/tag/v0.5.0
+[0.4.2]: https://github.com/CalmSun/dsh-aupdate/releases/tag/v0.4.2
+[0.4.1]: https://github.com/CalmSun/dsh-aupdate/releases/tag/v0.4.1
+[0.4.0]: https://github.com/CalmSun/dsh-aupdate/releases/tag/v0.4.0
+[0.3.2]: https://github.com/CalmSun/dsh-aupdate/releases/tag/v0.3.2
+[0.3.1]: https://github.com/CalmSun/dsh-aupdate/releases/tag/v0.3.1
+[0.3.0]: https://github.com/CalmSun/dsh-aupdate/releases/tag/v0.3.0
+[0.2.0]: https://github.com/CalmSun/dsh-aupdate/releases/tag/v0.2.0
+[0.1.0]: https://github.com/CalmSun/dsh-aupdate/releases/tag/v0.1.0
