@@ -168,6 +168,8 @@ window.__ModuleLoader__.load({
         versionsNoop: '已经是这一版',
         versionsFail: '切换失败',
         versionsReverted: '这一版加载不起来，已退回原版本',
+        versionsBad: '加载失败过',
+        versionsBadHint: '这一版在这台 DSH 上加载不起来，已禁止切换',
         versionsTotal: '共 {n} 个版本',
         versionsCheckInstall: '检查并安装',
         versionsCheckOnly: '只检查',
@@ -377,6 +379,8 @@ window.__ModuleLoader__.load({
         versionsNoop: 'Already on this version',
         versionsFail: 'Switch failed',
         versionsReverted: 'This version would not load; reverted to the previous one',
+        versionsBad: 'failed to load',
+        versionsBadHint: 'This version would not load on this DSH; switching is blocked',
         versionsTotal: '{n} versions',
         versionsCheckInstall: 'Check and install',
         versionsCheckOnly: 'Check only',
@@ -2214,13 +2218,21 @@ window.__ModuleLoader__.load({
                               (listed.latest !== '' ? ' · ' + T.versionsLatest + ' ' + listed.latest : '')),
                             (listed.versions ?? []).map((row) => {
                               const isCurrent = row.version === item.version
-                              const blocked = row.ok === false
+                              // 两件事都会禁用按钮：这台宿主装不了（兼容性），
+                              // 或者之前换代码时失败过（记在 bad 列表里）。
+                              const bad = (listed.bad ?? []).find((entry) => entry.version === row.version)
+                              const blocked = row.ok === false || bad !== undefined
                               return h('div', { key: row.version, className: S.vrow },
                                 h('span', { className: S.vnum }, row.version),
                                 isCurrent ? h('span', { className: S.pivot }, T.versionsCurrent) : null,
                                 row.version === listed.latest && !isCurrent ? h('span', { className: S.pivot }, T.versionsLatest) : null,
                                 row.deprecated === true ? h('span', { className: S.dim }, T.versionsDeprecated) : null,
-                                blocked ? h('span', { className: S.bad, title: T.versionsNeed.replace('{r}', row.need || '?') }, T.versionsBlocked) : null,
+                                blocked
+                                  ? h('span', {
+                                      className: S.bad,
+                                      title: bad !== undefined ? T.versionsBadHint + '：' + (bad.detail || '') : T.versionsNeed.replace('{r}', row.need || '?'),
+                                    }, bad !== undefined ? T.versionsBad : T.versionsBlocked)
+                                  : null,
                                 h('div', { className: S.vact },
                                   isCurrent
                                     ? null

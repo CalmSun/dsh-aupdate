@@ -339,6 +339,9 @@ function makeReasonTemplates(lang) {
       : `${listOf(reasons, sep)} — not installing this cycle`),
     noCli: () => (zh ? '找不到 dsh 命令行入口，无法安装' : 'dsh CLI entry not found; cannot install'),
     noneInstalled: () => (zh ? '一个包都没装成' : 'No package installed successfully'),
+    knownBadVersion: (version, detail) => (zh
+      ? version + ' 之前在这台 DSH 上加载失败过（' + detail + '），已阻止再次切换；要重试请先在列表里清除这条记录'
+      : version + ' failed to load on this host before (' + detail + '); switching is blocked — clear the record to retry'),
     switchApplyFailed: (detail) => (zh
       ? '这一版加载不起来，已退回原版本：' + detail
       : 'This version would not load; reverted to the previous one: ' + detail),
@@ -1102,6 +1105,33 @@ function saveFailures(rows) {
   }
 }
 
+/**
+ * 「这一版在这台宿主上加载不起来」。
+ *
+ * 和 noteFailure（装不上）分开记：那个会被 suppressHours 过期清掉，而这里记的是
+ * 「换代码时炸了」——它不会因为时间过去就变好，除非宿主或插件本身变了。
+ * 存在同一个 failures 文件里，用 'load!' 前缀区分，省一个文件。
+ */
+function noteBadVersion(pkgName, version, detail) {
+  const key = 'load!' + pkgName + '@' + version
+  const rows = readFailures().filter((row) => row.key !== key)
+  rows.unshift({ key, at: new Date().toISOString(), detail: oneLine(detail, 300) })
+  saveFailures(rows.slice(0, FAILURE_MAX))
+}
+
+function badVersionOf(pkgName, version) {
+  const key = 'load!' + pkgName + '@' + version
+  const row = readFailures().find((item) => item.key === key)
+  return row === undefined ? null : row
+}
+
+function clearBadVersion(pkgName, version) {
+  const key = 'load!' + pkgName + '@' + version
+  const rows = readFailures()
+  if (!rows.some((row) => row.key === key)) return
+  saveFailures(rows.filter((row) => row.key !== key))
+}
+
 function noteFailure(pkgName, version) {
   const key = pkgName + '@' + version
   const rows = readFailures().filter((row) => row.key !== key)
@@ -1504,6 +1534,16 @@ async function switchVersion(ctxRef, pkgName, version) {
   if (compat !== null && !compat.ok) {
     return { ok: false, from: current, to: version, reason: { code: 'compatBlocked', args: [version, compat.range, compat.dsh] } }
   }
+  // 之前在这台宿主上试过、换代码失败过的版本：直接拒绝，别让用户再点一次同样的坑。
+  const known = badVersionOf(pkgName, version)
+  if (known !== null) {
+    return {
+      ok: false,
+      from: current,
+      to: version,
+      reason: { code: 'knownBadVersion', args: [version, oneLine(known.detail ?? '', 160)] },
+    }
+  }
   const runner = cliRunner()
   if (runner === null) return { ok: false, from: current, to: version, reason: { code: 'noCli' } }
   const lock = takeProfileLock(profileDir, new Date())
@@ -1553,8 +1593,11 @@ async function switchVersion(ctxRef, pkgName, version) {
             profile: profileName,
             rolledBack: true,
           })
-          await hotApply(ctxRef.ctx, [])
-          writeLog('switchReverted', [pkgName, version, current])
+          // 退回之后同样要换一次代码——不记结果的话，日志里看不到「现在好了没有」。
+          const backReload = await hotApply(ctxRef.ctx, [])
+          writeLog('switchReverted', [pkgName, version, current, backReload?.status ?? 'none'])
+          // 记住「这一版在这台宿主上加载不起来」，下次在列表里直接标出来、不让点。
+          noteBadVersion(pkgName, version, reload.reason ?? '')
         } else {
           writeLog('switchRevertFailed', [pkgName, current, back.detail ?? ''])
         }
@@ -2983,7 +3026,11 @@ function registerRoutes(scope, ctxRef) {
             const live = settingsOf(ctxRef.config)
             const listed = await publishedVersions(target, live.registry)
             const profileDir = profileDirOf(ctxRef.ctx)
-            sendJson(res, 200, { ...listed, installed: installedVersion(profileDir, target, null) })
+            // 带上「这台宿主上加载失败过」的版本，界面直接把那些行标出来、按钮禁用。
+            const bad = readFailures()
+              .filter((row) => typeof row.key === 'string' && row.key.startsWith('load!' + target + '@'))
+              .map((row) => ({ version: row.key.slice(('load!' + target + '@').length), detail: oneLine(row.detail ?? '', 160) }))
+            sendJson(res, 200, { ...listed, installed: installedVersion(profileDir, target, null), bad })
           } catch (error) {
             sendJson(res, 502, { error: oneLine(error?.message ?? error, 200) })
           }
