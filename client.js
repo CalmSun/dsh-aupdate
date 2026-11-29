@@ -171,6 +171,11 @@ window.__ModuleLoader__.load({
         versionsBad: '加载失败过',
         versionsBadHint: '这一版在这台 DSH 上加载不起来，已禁止切换',
         versionsTotal: '共 {n} 个版本',
+        versionsTruncated: '共 {n} 个版本，这里列最近 {m} 个',
+        versionsBadClear: '清除记录',
+        versionsBadClearDone: '已清除记录，可以重试这一版',
+        versionsDeferred: '本轮限量，还有 {n} 个排到下一轮',
+        runStarted: '这一轮已开始，进度看上面',
         versionsCheckInstall: '检查并安装',
         versionsCheckOnly: '只检查',
         versionsUpgradeAll: '一键升级',
@@ -382,6 +387,11 @@ window.__ModuleLoader__.load({
         versionsBad: 'failed to load',
         versionsBadHint: 'This version would not load on this DSH; switching is blocked',
         versionsTotal: '{n} versions',
+        versionsTruncated: '{n} versions in total; showing the newest {m}',
+        versionsBadClear: 'Clear record',
+        versionsBadClearDone: 'Record cleared; this version can be retried',
+        versionsDeferred: 'Capped this cycle; {n} left for the next round',
+        runStarted: 'The cycle has started; watch the progress above',
         versionsCheckInstall: 'Check and install',
         versionsCheckOnly: 'Check only',
         versionsUpgradeAll: 'Upgrade all',
@@ -1808,6 +1818,11 @@ window.__ModuleLoader__.load({
             vanished.map((row) => row.name + '@' + (row.target ?? '?')).join('，'),
           )
         })(),
+        // 被 maxPerCycle 压到下一轮的那些：不说出来的话，用户会以为「可升级」
+        // 的数字凭空少了几个，只能去翻日志。
+        (Array.isArray(last?.deferred) && last.deferred.length > 0)
+          ? h('p', { className: S.hint }, T.versionsDeferred.replace('{n}', String(last.deferred.length)))
+          : null,
         updates.length > 0
           ? h('div', { className: S.scrollList },
               updates.map((row, index) => h('div', { key: row.name + ':' + index, className: 'dsh-au-line' },
@@ -2040,6 +2055,23 @@ window.__ModuleLoader__.load({
         await reload()
       }, [busy, post, reload])
 
+      // 清掉「这一版加载不起来」的记录：清完重新拉这个包的版本列表，
+      // 那一行的按钮就回来了。误判、或者在别的 DSH 版本上失败过的，靠这个解。
+      const clearBad = useCallback(async (name, version) => {
+        if (busy !== '') return
+        setBusy(name + '@' + version)
+        setHint('')
+        await post('versions/clear', { name, version })
+        setLists((prev) => {
+          const next = { ...prev }
+          delete next[name]
+          return next
+        })
+        setHint(T.versionsBadClearDone)
+        setBusy('')
+        await reload()
+      }, [busy, post, reload])
+
       const runCycle = useCallback(async (mode, names, fresh, force) => {
         if (busy !== '') return
         setBusy('cycle')
@@ -2047,7 +2079,9 @@ window.__ModuleLoader__.load({
         const { ok, payload } = await post('run', { mode, names: names ?? [], fresh: fresh === true, force: force === true })
         if (!ok) setHint(T.versionsFail)
         else if (payload?.started === false) setHint(payload?.reason || T.running)
-        else setHint(T.runDone)
+        // 后端现在不等整轮跑完就回话（一轮可能好几分钟），所以「已开始」而不是「已完成」。
+        // 结果看「上一次」卡片，它按进度轮询。
+        else setHint(payload?.started === true ? T.runStarted : T.runDone)
         setBusy('')
         await reload()
       }, [busy, post, reload])
@@ -2214,7 +2248,13 @@ window.__ModuleLoader__.load({
                       ? listed === undefined
                         ? h('span', { className: S.hint }, T.versionsLoading)
                         : h('div', { className: S.vlist },
-                            h('span', { className: S.dim }, T.versionsTotal.replace('{n}', String(listed.total ?? 0)) +
+                            h('span', { className: S.dim },
+                              // 截断要说出来：只列最近 80 个，不能让人以为更老的版本不存在。
+                              ((listed.total ?? 0) > (listed.versions ?? []).length
+                                ? T.versionsTruncated
+                                    .replace('{n}', String(listed.total ?? 0))
+                                    .replace('{m}', String((listed.versions ?? []).length))
+                                : T.versionsTotal.replace('{n}', String(listed.total ?? 0))) +
                               (listed.latest !== '' ? ' · ' + T.versionsLatest + ' ' + listed.latest : '')),
                             (listed.versions ?? []).map((row) => {
                               const isCurrent = row.version === item.version
@@ -2234,6 +2274,16 @@ window.__ModuleLoader__.load({
                                     }, bad !== undefined ? T.versionsBad : T.versionsBlocked)
                                   : null,
                                 h('div', { className: S.vact },
+                                  // 「加载失败过」是可以撤销的：清掉记录后这一行就恢复可点。
+                                  // 没有这个入口，一次误判会把版本永久钉死在这里。
+                                  bad !== undefined && !isCurrent
+                                    ? h('button', {
+                                        type: 'button',
+                                        className: S.btn,
+                                        disabled: busy !== '',
+                                        onClick: () => void clearBad(item.name, row.version),
+                                      }, T.versionsBadClear)
+                                    : null,
                                   isCurrent
                                     ? null
                                     : h('button', {

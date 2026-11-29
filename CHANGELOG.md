@@ -9,6 +9,45 @@
 > `package.json`（是拿前一个提交的状态发布的）。因此它们**没有对应的 git tag 与 Release**，
 > 也不在下面的 `## [x.y.z]` 列表里。要装请用 npm 版本号，或直接装 latest。
 
+## [0.9.0] — 2026-11-29
+
+0.9.0 是一次**功能与健壮性**的更新，不是文档改版。0.8.x 一路修到 13，这次补齐了几处
+真正的缺口，并把两个长期没有入口的能力（清除加载失败记录、版本列表强制刷新）做完整。
+
+### 修复
+- **装失败时的「包消失自动救回」是死代码**（0.8.8 引入）：`installOne` 里「装前读一次磁盘版本」
+  这一行排在 `runOnce` **之后**，读到的已是旧目录被删掉之后的状态，`before` 恒为 `null`，
+  两个 `vanished` 分支永远不会成立——最强调的那道安全线没在工作。现在改回装前读取，
+  并补了 `aupdate-vanish-restore-test.mjs`：4 个用例覆盖「删除后失败」「成功但磁盘无包」「
+  普通失败不误判」，修复前 3 个失败，修复后全过。
+
+### 新增
+- **清除「这一版加载不起来」的记录**：此前 `noteBadVersion` 记下的版本永久标红禁用，
+  没有任何出口。现在版本列表里带「加载失败过」的行多了一个**清除记录**按钮，
+  清完重新拉该包的版本列表，按钮即恢复可点。新增 `POST /api/dsh-aupdate/versions/clear`。
+- **记录按宿主版本失效**：`load!` 记录现在存下当时的 DSH 版本，`badVersionOf` 在宿主换了
+  版本后自动放行（旧结论是针对另一个宿主的）。读不到当前版本时仍然拦，宁可保守。
+- **回滚前做 DSH 兼容性预检**：`rollbackOne` 与 `switchVersion` 走同一套 `compatOf` 判定。
+  不先问一句，宿主闸门会在 bundle 已经卸下之后才拒绝，留下一半装的状态。
+  被拦时写 `rollbackBlocked` 日志，界面提示该版本需要哪个 DSH 版本。
+- **`maxPerCycle` 截断项不再静默丢弃**：被压到下一轮的条目记进 `report.deferred`，
+  随 `/state` 透出，「上一次」卡片显示「本轮限量，还有 N 个排到下一轮」——
+  之前这些条目从「可升级」里凭空消失，只能翻日志。
+- **`POST /run` 立即返回**：原来要等整轮跑完（最坏 N × 420 秒）才回话，连接先超时。
+  现在只回 `{ started: true }`，结果由客户端轮询 `/state` 里的 `lastRun` 拿到，
+  并给这个 `promise` 加了未处理拒绝的兜底。界面提示从「检查完成」改成「这一轮已开始」。
+- **`GET /versions` 支持 `fresh=1`**：绕过 5 分钟缓存，刚发新版时不必等缓存过期才看见。
+- **版本列表说明截断**：包的历史版本超过 80 个时，界面明确写「共 N 个版本，这里列最近 M 个」，
+  不再让人以为更老的版本不存在。
+
+### 变更
+- 新增日志模板 `runRejected`、`rollbackBlocked`、`badVersionCleared`；新增文案键
+  `versionsBadClear`、`versionsBadClearDone`、`versionsTruncated`、`versionsDeferred`、
+  `runStarted`（中英各一份，键对称由 `tools/check-repository.mjs` 校验）。
+- `installOne` 的装前读取位置前移，注释与实现重新对齐。
+- `lastRun` 与 `/state` 的 `lastRun` 增加 `deferred` 字段。
+
+## [0.8.13] — 2026-11-29
 ## [0.8.13] — 2026-11-29
 
 ### 新增

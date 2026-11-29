@@ -155,7 +155,10 @@ version", this one is "keep the scene".
 Every successful install is recorded with the package name, the previous version,
 the new version, and a timestamp, in `~/.dsh/aupdate-history.json`. The settings
 page lists them and can roll the most recent update back to its previous version.
-A rollback applies once: the same downgrade cannot be replayed.
+A rollback applies once: the same downgrade cannot be replayed. It runs the same DSH
+compatibility check as a version switch first: the host's gate only refuses after the
+bundle is gone, so a rollback to a version that cannot load here would leave a half
+installed plugin behind.
 
 The list keeps a fixed height and scrolls inside its own box, so a hundred entries make
 that one card longer instead of pushing the whole page down.

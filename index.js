@@ -218,6 +218,13 @@ function makeLogTemplates(lang) {
     toolRegistered: (ok) => (zh ? `工具注册：${ok ? '成功' : '失败'}` : `Tool registered: ${ok ? 'ok' : 'failed'}`),
     toolRegisterThrew: (msg) => (zh ? `注册工具时抛错：${msg}` : `Tool registration threw: ${msg}`),
     routeFailed: (msg) => (zh ? `接口处理出错：${msg}` : `Route failed: ${msg}`),
+    runRejected: (msg) => (zh ? `这一轮没能跑完：${msg}` : `The cycle could not finish: ${msg}`),
+    rollbackBlocked: (name, version, range, dsh) => (zh
+      ? `回滚 ${name} 到 ${version} 被拦下：该版本要求 DSH ${range}，当前宿主是 ${dsh}`
+      : `Rollback of ${name} to ${version} blocked: it needs DSH ${range}, this host is ${dsh}`),
+    badVersionCleared: (name, version) => (zh
+      ? `已清除 ${name}@${version} 的「加载失败」记录`
+      : `Cleared the "failed to load" record for ${name}@${version}`),
     routeReady: (prefix) => (zh ? `设置接口已就绪：${prefix}` : `Settings route ready: ${prefix}`),
     routeReadyNoScope: (prefix) => (zh ? `设置接口已就绪（没有 effect 作用域）：${prefix}` : `Settings route ready (no effect scope): ${prefix}`),
     routeRegisterFailed: (msg) => (zh ? `无法注册设置接口：${msg}` : `Could not register the settings route: ${msg}`),
@@ -1115,14 +1122,21 @@ function saveFailures(rows) {
 function noteBadVersion(pkgName, version, detail) {
   const key = 'load!' + pkgName + '@' + version
   const rows = readFailures().filter((row) => row.key !== key)
-  rows.unshift({ key, at: new Date().toISOString(), detail: oneLine(detail, 300) })
+  // 记下「在哪个宿主版本上炸的」：这条结论只对那个宿主成立。换了 DSH 之后
+  // 加载失败的原因（bundle 里声明的包名、宿主闸门）可能已经不同了，不能沿用。
+  rows.unshift({ key, at: new Date().toISOString(), detail: oneLine(detail, 300), dsh: dshVersion() ?? '' })
   saveFailures(rows.slice(0, FAILURE_MAX))
 }
 
 function badVersionOf(pkgName, version) {
   const key = 'load!' + pkgName + '@' + version
   const row = readFailures().find((item) => item.key === key)
-  return row === undefined ? null : row
+  if (row === undefined) return null
+  // 宿主换过版本就不再生效：那是另一台宿主的结论。读不到当前版本时仍然拦，
+  // 宁可保守——真出问题用户还能手动清除这条记录。
+  const here = dshVersion()
+  if (here !== null && typeof row.dsh === 'string' && row.dsh !== '' && row.dsh !== here) return null
+  return row
 }
 
 function clearBadVersion(pkgName, version) {
@@ -1467,11 +1481,11 @@ const versionsCache = new Map()
 const VERSIONS_TTL_MS = 5 * 60 * 1000
 const ABBREVIATED_ACCEPT = 'application/vnd.npm.install-v1+json'
 
-async function publishedVersions(pkgName, registry) {
+async function publishedVersions(pkgName, registry, fresh = false) {
   const base = tagsBaseOf(registry)
   const key = base + '|' + pkgName
   const hit = versionsCache.get(key)
-  if (hit !== undefined && Date.now() - hit.at < VERSIONS_TTL_MS) return hit.value
+  if (fresh !== true && hit !== undefined && Date.now() - hit.at < VERSIONS_TTL_MS) return hit.value
   const url = base + '/' + pkgName.replace('/', '%2f')
   const response = await fetch(url, {
     headers: { accept: ABBREVIATED_ACCEPT },
@@ -1875,6 +1889,14 @@ async function installOne(runner, profileName, profileDir, pkgName, version, reg
   // 只作用于这个子进程，不动 profile 的 .npmrc，也不动 pnpm 自己的配置。
   const env = { ...runner.env, CI: '1' }
   if (registry !== '') env.npm_config_registry = registry
+  // 装前记下磁盘上是什么：pnpm 换版本时是「先删旧目录、再 import 新的」，
+  // 一旦 import 被 EPERM 之类打断，旧版就没了、新版也没落盘——包整个消失。
+  // 只看「命令成功与否」看不出这种半装状态，所以前后各读一次。
+  //
+  // 这一句必须排在 runOnce **之前**：装完再读，读到的已经是「旧目录删掉之后」的
+  // 状态，before 永远是 null，下面两处 vanished 判定就都不会成立，救回逻辑是死代码。
+  versionCache.delete(join(profileDir, 'node_modules', pkgName, 'package.json'))
+  const before = installedVersion(profileDir, pkgName, null)
   const result = await runOnce(runner.command, args, {
     cwd: profileDir,
     env,
@@ -1882,11 +1904,6 @@ async function installOne(runner, profileName, profileDir, pkgName, version, reg
     timeoutMs: INSTALL_TIMEOUT_MS,
   })
   const tail = String(result.output ?? '').trim().split('\n').slice(-4).join(' / ')
-  // 装前记下磁盘上是什么：pnpm 换版本时是「先删旧目录、再 import 新的」，
-  // 一旦 import 被 EPERM 之类打断，旧版就没了、新版也没落盘——包整个消失。
-  // 只看「命令成功与否」看不出这种半装状态，所以前后各读一次。
-  versionCache.delete(join(profileDir, 'node_modules', pkgName, 'package.json'))
-  const before = installedVersion(profileDir, pkgName, null)
   if (!result.ok) {
     versionCache.delete(join(profileDir, 'node_modules', pkgName, 'package.json'))
     const after = installedVersion(profileDir, pkgName, null)
@@ -2382,6 +2399,8 @@ async function runCycle(mode, ctxRef, options = {}) {
     // 镜像落后 / 兼容性拦下：声明在字面量里，push 时不会碰到 undefined。
     lagged: [],
     blocked: [],
+    // 这一轮因为 maxPerCycle 被压到下一轮的条目：界面要能说清「还有几个」。
+    deferred: [],
     reload: null,
     reason: '',
     snapshot: '',
@@ -2472,10 +2491,13 @@ async function runCycle(mode, ctxRef, options = {}) {
     }
     // 单轮上限：装包会一直占着 pnpm 锁，一轮装 20 个能把 profile 占住几十分钟。
     // 超出部分留在 updates 里，下一轮接着装——「发现」和「这一轮装到哪」是两件事。
-    const deferred = settings.maxPerCycle > 0 ? report.updates.length - settings.maxPerCycle : 0
-    if (deferred > 0) {
+    const overCap = settings.maxPerCycle > 0 ? report.updates.length - settings.maxPerCycle : 0
+    if (overCap > 0) {
+      // 被截掉的不能直接丢：它们仍然是「可更新」，只是排到下一轮。
+      // 丢掉会让界面上的「可升级」凭空少几个，用户只能翻日志猜。
+      report.deferred = report.updates.slice(settings.maxPerCycle).map((item) => ({ name: item.name, from: item.current ?? '', to: item.target }))
       report.updates = report.updates.slice(0, settings.maxPerCycle)
-      writeLog('capped', [settings.maxPerCycle, deferred])
+      writeLog('capped', [settings.maxPerCycle, overCap])
     }
     // 手动「一键升级」传 force：用户当场点了装，就不该被「自动安装」这个开关挡住——
     // 那个开关管的是定时轮次，不是人按下的按钮。
@@ -2546,6 +2568,7 @@ async function runCycle(mode, ctxRef, options = {}) {
       // 这一轮「镜像落后」与「兼容性拦下」的明细：界面要能指着名字说清为什么。
       lagged: Array.isArray(report.lagged) ? report.lagged : [],
       blocked: Array.isArray(report.blocked) ? report.blocked : [],
+      deferred: Array.isArray(report.deferred) ? report.deferred : [],
       // 结构化存：界面要分开排「包名」和「版本」，句子做不到。
       updates: report.updates.map((item) => ({ name: item.name, from: item.current ?? '', to: item.target })),
       installed: report.installed.map((item) => item.name + '@' + item.version + (item.ok ? '' : ' !failed')),
@@ -2693,6 +2716,14 @@ async function rollbackOne(ctxRef, entryName) {
   if (row === undefined) return { ok: false, reason: { code: 'rollbackNoRecord', args: [entryName] } }
   const profileDir = profileDirOf(ctxRef.ctx)
   const profileName = basename(profileDir)
+  // 回滚同样是把包换成一个别的版本：那个旧版本声明的 engines.dsh 可能不满足当前宿主。
+  // 不先问一句，宿主的闸门会在 bundle 已经卸下之后才拒绝，留下一半装的状态——
+  // 和切版本踩的是同一个坑，所以走同一条预检。
+  const compat = await compatOf(row.name, row.from, settings.registry)
+  if (compat !== null && !compat.ok) {
+    writeLog('rollbackBlocked', [row.name, row.from, compat.range, compat.dsh])
+    return { ok: false, reason: { code: 'compatBlocked', args: [row.from, compat.range, compat.dsh] } }
+  }
   const runner = cliRunner()
   if (runner === null) return { ok: false, reason: { code: 'noCli' } }
   // 回滚也是一次 pnpm 安装，和定时轮次抢同一把 profile 锁。
@@ -2933,6 +2964,7 @@ function settingsSnapshot(config, ctxRef, lang) {
       installed: lastRun.installed,
       lagged: Array.isArray(lastRun.lagged) ? lastRun.lagged : [],
       blocked: Array.isArray(lastRun.blocked) ? lastRun.blocked : [],
+      deferred: Array.isArray(lastRun.deferred) ? lastRun.deferred : [],
       reload: lastRun.reload,
       snapshot: lastRun.snapshot ?? '',
     },
@@ -3024,12 +3056,16 @@ function registerRoutes(scope, ctxRef) {
           }
           try {
             const live = settingsOf(ctxRef.config)
-            const listed = await publishedVersions(target, live.registry)
+            // fresh=1 绕过 5 分钟缓存：刚发了新版时，等缓存过期才看见没有道理。
+            const listed = await publishedVersions(target, live.registry, url.searchParams.get('fresh') === '1')
             const profileDir = profileDirOf(ctxRef.ctx)
             // 带上「这台宿主上加载失败过」的版本，界面直接把那些行标出来、按钮禁用。
+            // 用 badVersionOf 而不是直接读文件：它会过滤掉「在别的 DSH 版本上炸的」记录，
+            // 换了宿主之后那条结论就过时了，不该继续把版本标红。
             const bad = readFailures()
               .filter((row) => typeof row.key === 'string' && row.key.startsWith('load!' + target + '@'))
-              .map((row) => ({ version: row.key.slice(('load!' + target + '@').length), detail: oneLine(row.detail ?? '', 160) }))
+              .map((row) => ({ version: row.key.slice(('load!' + target + '@').length), detail: oneLine(row.detail ?? '', 160), dsh: row.dsh ?? '' }))
+              .filter((row) => badVersionOf(target, row.version) !== null)
             sendJson(res, 200, { ...listed, installed: installedVersion(profileDir, target, null), bad })
           } catch (error) {
             sendJson(res, 502, { error: oneLine(error?.message ?? error, 200) })
@@ -3078,6 +3114,22 @@ function registerRoutes(scope, ctxRef) {
           const [ping, root] = await Promise.allSettled([probe(target + '/-/ping'), probe(target + '/')])
           const ok = (ping.status === 'fulfilled' && ping.value === true) || (root.status === 'fulfilled' && root.value === true)
           sendJson(res, 200, { ok, url: target, ms: Date.now() - started })
+          return
+        }
+        if (suffix === '/versions/clear') {
+          // 把「这一版加载不起来」的记录清掉，让用户能重试一次。
+          // 没有这个入口，一条误判就会把那个版本永久钉死。
+          const body = await readBody(req)
+          const target = typeof body?.name === 'string' ? body.name : ''
+          const version = typeof body?.version === 'string' ? body.version : ''
+          if (target === '' || version === '') {
+            sendJson(res, 400, { error: 'missing name or version' })
+            return
+          }
+          clearBadVersion(target, version)
+          versionsCache.clear()
+          writeLog('badVersionCleared', [target, version])
+          sendJson(res, 200, { ok: true, name: target, version })
           return
         }
         if (suffix === '/switch') {
@@ -3129,16 +3181,23 @@ function registerRoutes(scope, ctxRef) {
         if (suffix === '/run') {
           const body = await readBody(req)
           const mode = body?.mode === 'check' ? 'check' : 'update'
-          const report = await beginningRun(mode, ctxRef, {
+          // 不等整轮跑完再回话：一轮里装 N 个包，最坏要 N × 420 秒，
+          // 把 HTTP 请求挂在那里几分钟，连接先超时，前端反而拿不到结果。
+          // 这里只确认「已经开跑」，结果由客户端轮询 /state 里的 lastRun 拿到。
+          const promise = beginningRun(mode, ctxRef, {
             names: Array.isArray(body?.names) ? body.names : [],
             fresh: body?.fresh === true,
             force: body?.force === true,
           })
-          if (report === null) {
+          if (promise === null) {
             sendJson(res, 200, { started: false, reason: renderReason({ code: 'alreadyRunning' }, url.searchParams.get('lang')) })
             return
           }
-          sendJson(res, 200, { started: true, status: report.status, reason: renderReason(report.reason, url.searchParams.get('lang')) })
+          // 兜住异步失败：没人 await 这个 promise，未处理的拒绝会让宿主报错。
+          promise.catch((error) => {
+            writeLog('runRejected', [oneLine(error?.message ?? error, 300)])
+          })
+          sendJson(res, 200, { started: true })
           return
         }
         sendJson(res, 404, { error: 'unknown endpoint' })
