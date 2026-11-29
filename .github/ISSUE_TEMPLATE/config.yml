@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 使用说明 / Documentation
+    url: https://github.com/CalmSun/dsh-aupdate#readme
+    about: 先看 README 与详细指南，多数配置问题在那里有答案
+  - name: 私密安全上报 / Private security report
+    url: https://github.com/CalmSun/dsh-aupdate/security/advisories/new
+    about: 漏洞请走私密渠道，不要开公开 issue
+  - name: 更新日志 / Changelog
+    url: https://github.com/CalmSun/dsh-aupdate/blob/main/CHANGELOG.md
+    about: 每个已发布版本改了什么

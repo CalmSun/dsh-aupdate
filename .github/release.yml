@@ -1,0 +1,12 @@
+{
+  "changelog": {
+    "categories": [
+      { "title": "新增 / Features", "labels": ["enhancement"] },
+      { "title": "修复 / Fixes", "labels": ["bug"] },
+      { "title": "安全 / Security", "labels": ["security"] },
+      { "title": "文档 / Documentation", "labels": ["documentation"] },
+      { "title": "维护 / Maintenance", "labels": ["dependencies", "maintenance"] },
+      { "title": "其他 / Other changes", "labels": ["*"] }
+    ]
+  }
+}

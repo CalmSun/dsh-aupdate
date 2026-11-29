@@ -9,6 +9,28 @@
 > `package.json`（是拿前一个提交的状态发布的）。因此它们**没有对应的 git tag 与 Release**，
 > 也不在下面的 `## [x.y.z]` 列表里。要装请用 npm 版本号，或直接装 latest。
 
+## [0.8.13] — 2026-11-29
+
+### 新增
+- 中英双 README：`README.md` 与 `README.en.md` 互为对照，顶部带语言切换
+- `docs/assets/banner-{zh-CN,en}.svg` 横幅与三张 `feature-*-{zh-CN,en}-{light,dark}.svg` 特性卡，
+  用 `<picture>` 跟随系统深浅色，不依赖外部图床
+- `docs/guide.zh-CN.md` / `docs/guide.en.md`：把原来的实现细节从 README 挪出来，README 只留入口
+- `CONTRIBUTING.md`、`AGENTS.md`、`SECURITY.md`、`SUPPORT.md`
+- `.github/`：issue 模板（bug / feature）、PR 模板、`release.yml` 分类规则、`labels.json`、`dependabot.yml`
+- `tools/check-repository.mjs` 与 CI：中英文案键对称、`dsh-au-` 类名与样式表闭合、README 图片存在性、
+  版本号与 CHANGELOG 一致、无本机路径与凭据
+- README 底部 Star History 图
+
+### 变更
+- README 从 688 行改成入口页：图标、一句话、横幅、徽章、首屏截图、三张特性卡、安装、状态与兼容性、
+  开发与参与、Star History、许可；详细说明见 `docs/guide.*.md`
+- `package.json` 的 `files` 增加 `README.en.md`、`CONTRIBUTING.md`、`SECURITY.md`、`SUPPORT.md`
+- `engines.dsh` 与兼容性说明在 README 里单独成表，不再散落在正文
+
+### 修复
+- 自检脚本解析 `COPY` 时会被嵌套对象里的同名键误导，改成在 `const COPY = {` 之后定位并跳过字符串字面量
+
 ## [0.8.12] — 2026-11-29
 
 ### 新增

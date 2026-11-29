@@ -1,0 +1,9 @@
+[
+  { "name": "bug", "color": "d73a4a", "description": "可复现的缺陷" },
+  { "name": "enhancement", "color": "a2eeef", "description": "新功能或改进" },
+  { "name": "documentation", "color": "0075ca", "description": "文档与说明" },
+  { "name": "security", "color": "b60205", "description": "安全问题" },
+  { "name": "dependencies", "color": "0366d6", "description": "依赖更新" },
+  { "name": "maintenance", "color": "fbca04", "description": "构建、CI 与仓库维护" },
+  { "name": "question", "color": "d876e3", "description": "使用疑问" }
+]
