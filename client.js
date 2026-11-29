@@ -175,7 +175,6 @@ window.__ModuleLoader__.load({
         versionsBadClear: '清除记录',
         versionsBadClearDone: '已清除记录，可以重试这一版',
         versionsDeferred: '本轮限量，还有 {n} 个排到下一轮',
-        runStarted: '这一轮已开始，进度看上面',
         versionsCheckInstall: '检查并安装',
         versionsCheckOnly: '只检查',
         versionsUpgradeAll: '一键升级',
@@ -391,7 +390,6 @@ window.__ModuleLoader__.load({
         versionsBadClear: 'Clear record',
         versionsBadClearDone: 'Record cleared; this version can be retried',
         versionsDeferred: 'Capped this cycle; {n} left for the next round',
-        runStarted: 'The cycle has started; watch the progress above',
         versionsCheckInstall: 'Check and install',
         versionsCheckOnly: 'Check only',
         versionsUpgradeAll: 'Upgrade all',
@@ -691,106 +689,172 @@ window.__ModuleLoader__.load({
     const CSS_ID = 'dsh-aupdate-styles'
 
     const CSS_TEXT = `
-.dsh-au-wrap{display:flex;flex-direction:column;gap:16px;padding:2px 0;font-size:13px;line-height:1.5;color:var(--dsw-alias-label-primary,#1f2328)}
+/* ── dsh-aupdate 0.9.1：仿 dsh-open-market 的观感 ──
+   奶白纸面、墨色描边、硬偏移投影、马卡龙底色、实心胶囊徽标。
+   颜色一律走宿主的 --dsw-alias-*，并带字面兜底，亮暗都能对上；
+   变量只声明在 .dsh-au-wrap 上，不会污染宿主和别的插件。
+   投影全部用 box-shadow，不改变盒子尺寸，避免布局跳动。 */
+.dsh-au-wrap{display:flex;flex-direction:column;gap:16px;padding:2px 0;font-size:13px;line-height:1.5;color:var(--dsw-alias-label-primary,#14284b);
+  --au-paper:var(--dsw-alias-bg-layer-1,#fff);
+  --au-surface:var(--dsw-alias-bg-module-platform,#f6eedd);
+  --au-ink:var(--dsw-alias-label-primary,#14284b);
+  --au-slate:var(--dsw-alias-label-secondary,#4f6282);
+  --au-caption:var(--dsw-alias-label-caption,#717f99);
+  --au-blue:var(--dsw-alias-button-info-fill,#2f6bff);
+  --au-accent:#2f6bff;
+  --au-line:var(--dsw-alias-border-l2,#14284b2e);
+  --au-line-2:var(--dsw-alias-border-l3,#14284b3d);
+  --au-line-3:var(--dsw-alias-border-l4,#14284b5c);
+  --au-success:var(--dsw-alias-state-success-primary,#19a974);
+  --au-warn:var(--dsw-alias-state-warn-primary,#e59a00);
+  --au-err:var(--dsw-alias-state-error-primary,#f0507a);
+  --au-hover:var(--dsw-alias-interactive-bg-hover,#2f6bff14);
+  --au-active:var(--dsw-alias-interactive-bg-active,#2f6bff26);
+  --au-radius-sm:var(--dsw-radius-sm,6px);
+  --au-radius-md:var(--dsw-radius-md,10px)}
+.dsh-au-wrap *,.dsh-au-wrap *::before,.dsh-au-wrap *::after{box-sizing:border-box}
 .dsh-au-head{display:flex;flex-direction:column;gap:3px}
-.dsh-au-title{margin:0;font-size:15px;font-weight:600}
-.dsh-au-sub{margin:0;font-size:12px;color:var(--dsw-alias-label-tertiary,rgba(128,128,128,.95))}
+.dsh-au-title{margin:0;font-size:16px;font-weight:600;color:var(--au-ink)}
+.dsh-au-sub{margin:0;font-size:12px;color:var(--au-caption)}
 
-.dsh-au-section{display:flex;flex-direction:column;gap:10px;padding:14px 15px;border-radius:12px;border:1px solid var(--dsw-alias-border-l1,rgba(128,128,128,.22));background:var(--dsw-alias-bg-layer-1,rgba(128,128,128,.03))}
-.dsh-au-h{margin:0;font-size:12px;font-weight:600;letter-spacing:.01em;color:var(--dsw-alias-label-secondary,rgba(128,128,128,1))}
-.dsh-au-note{margin:0;font-size:12px;color:var(--dsw-alias-label-tertiary,rgba(128,128,128,.95))}
-.dsh-au-err{margin:0;font-size:12px;color:var(--dsw-alias-state-error-primary,#d9534f)}
+/* 区块卡片：纸面 + 描边 + 硬投影 + 一抹马卡龙底色 */
+.dsh-au-section{display:flex;flex-direction:column;gap:10px;padding:14px 15px;border-radius:14px;
+  border:1px solid var(--au-line);box-shadow:0 1px 0 var(--au-line-2);
+  background:linear-gradient(160deg,color-mix(in srgb,var(--au-accent) 7%,transparent),transparent 55%),var(--au-paper)}
+/* 小节标题带一枚带色圆角方块，和市场的带色小图标对齐 */
+.dsh-au-h{margin:0;font-size:12px;font-weight:600;letter-spacing:.01em;color:var(--au-slate);
+  display:flex;align-items:center;gap:6px}
+.dsh-au-h::before{content:"";flex:0 0 auto;width:18px;height:18px;border-radius:6px;
+  background:color-mix(in srgb,var(--au-accent) 26%,transparent);
+  box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--au-accent) 60%,transparent)}
+.dsh-au-note{margin:0;font-size:12px;color:var(--au-caption)}
+.dsh-au-err{margin:0;font-size:12px;color:var(--au-err)}
 
 .dsh-au-row{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
 .dsh-au-col{display:flex;flex-direction:column;gap:6px}
 .dsh-au-line{display:flex;align-items:baseline;gap:8px}
 .dsh-au-labelbox{display:flex;flex-direction:column;gap:1px;min-width:0}
 .dsh-au-label{font-weight:500}
-.dsh-au-hint{font-size:11.5px;color:var(--dsw-alias-label-caption,rgba(128,128,128,.85))}
-.dsh-au-status{font-size:12px;color:var(--dsw-alias-label-tertiary,rgba(128,128,128,.95))}
-.dsh-au-meta{display:flex;gap:12px;flex-wrap:wrap;font-size:12px;color:var(--dsw-alias-label-tertiary,rgba(128,128,128,.95))}
-.dsh-au-num{font-variant-numeric:tabular-nums;color:var(--dsw-alias-label-secondary,inherit)}
+.dsh-au-hint{font-size:11.5px;color:var(--au-caption)}
+.dsh-au-status{font-size:12px;color:var(--au-slate)}
+.dsh-au-meta{display:flex;gap:12px;flex-wrap:wrap;font-size:12px;color:var(--au-caption)}
+.dsh-au-num{font-variant-numeric:tabular-nums;color:var(--au-slate)}
 
+/* 现状四格：每格带一点马卡龙底色，数字加粗、等宽 */
 .dsh-au-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(152px,1fr));gap:10px}
-.dsh-au-stat{display:flex;flex-direction:column;gap:1px;padding:10px 12px;border-radius:10px;border:1px solid var(--dsw-alias-border-l1,rgba(128,128,128,.22));background:var(--dsw-alias-bg-layer-2,rgba(128,128,128,.05))}
-.dsh-au-stat-k{font-size:11.5px;color:var(--dsw-alias-label-caption,rgba(128,128,128,.85))}
-.dsh-au-stat-v{font-size:17px;font-weight:600;font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dsh-au-stat{display:flex;flex-direction:column;gap:2px;padding:11px 13px;border-radius:12px;
+  border:1px solid var(--au-line);background:var(--au-surface);box-shadow:0 1px 0 var(--au-line-2);
+  transition:border-color .15s}
+.dsh-au-stat:hover{border-color:var(--au-line-2)}
+.dsh-au-stat-k{font-size:11.5px;color:var(--au-caption)}
+.dsh-au-stat-v{font-size:19px;font-weight:700;letter-spacing:-.01em;color:var(--au-ink);
+  font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
-.dsh-au-badge{display:inline-flex;align-items:center;align-self:flex-start;gap:4px;padding:1px 8px;border-radius:999px;font-size:11px;line-height:1.6;border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.28));color:var(--dsw-alias-label-secondary,inherit)}
-.dsh-au-badge.ok{color:var(--dsw-alias-state-success-primary,#2f9e44);border-color:var(--dsw-alias-state-success-tertiary,rgba(47,158,68,.4));background:color-mix(in oklch,var(--dsw-alias-state-success-primary,#2f9e44),transparent 90%)}
-.dsh-au-badge.warn{color:var(--dsw-alias-state-warn-primary,#b8860b);border-color:var(--dsw-alias-state-warn-tertiary,rgba(184,134,11,.4));background:color-mix(in oklch,var(--dsw-alias-state-warn-primary,#b8860b),transparent 90%)}
-.dsh-au-badge.err{color:var(--dsw-alias-state-error-primary,#d9534f);border-color:color-mix(in oklch,var(--dsw-alias-state-error-primary,#d9534f),transparent 55%);background:color-mix(in oklch,var(--dsw-alias-state-error-primary,#d9534f),transparent 90%)}
-.dsh-au-badge.run{color:var(--dsw-alias-state-business-primary,#4d6bfe);border-color:color-mix(in oklch,var(--dsw-alias-state-business-primary,#4d6bfe),transparent 55%);background:color-mix(in oklch,var(--dsw-alias-state-business-primary,#4d6bfe),transparent 90%)}
+/* 徽标：实心胶囊，和市场的 chip 一致；颜色决定语义 */
+.dsh-au-badge{display:inline-flex;align-items:center;align-self:flex-start;gap:4px;padding:1px 9px;border-radius:999px;
+  font-size:11px;font-weight:600;line-height:1.7;white-space:nowrap;
+  border:1px solid var(--au-line-2);color:var(--au-slate);background:var(--au-surface)}
+/* 语义色文字一律和 ink 混：亮色下压暗、暗色下提亮，两种主题都能读到，
+   不写死某个色值——写死了暗色主题就只剩一团看不清的深字。 */
+.dsh-au-badge.ok{color:color-mix(in srgb,var(--au-success) 72%,var(--au-ink));border-color:color-mix(in srgb,var(--au-success) 55%,transparent);background:color-mix(in srgb,var(--au-success) 16%,transparent)}
+.dsh-au-badge.warn{color:color-mix(in srgb,var(--au-warn) 62%,var(--au-ink));border-color:color-mix(in srgb,var(--au-warn) 55%,transparent);background:color-mix(in srgb,var(--au-warn) 18%,transparent)}
+.dsh-au-badge.err{color:color-mix(in srgb,var(--au-err) 72%,var(--au-ink));border-color:color-mix(in srgb,var(--au-err) 55%,transparent);background:color-mix(in srgb,var(--au-err) 16%,transparent)}
+.dsh-au-badge.run{color:color-mix(in srgb,var(--au-blue) 72%,var(--au-ink));border-color:color-mix(in srgb,var(--au-blue) 55%,transparent);background:color-mix(in srgb,var(--au-blue) 16%,transparent)}
 
-.dsh-au-input{width:96px;padding:4px 8px;border-radius:8px;border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.32));background:var(--dsw-alias-bg-layer-2,transparent);color:inherit;font:inherit;font-size:13px;text-align:right;transition:border-color .15s}
-.dsh-au-select{padding:4px 8px;border-radius:8px;border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.32));background:var(--dsw-alias-bg-layer-2,transparent);color:inherit;font:inherit;font-size:13px;min-width:132px;transition:border-color .15s}
-.dsh-au-url{width:240px;max-width:100%;padding:4px 8px;border-radius:8px;border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.32));background:var(--dsw-alias-bg-layer-2,transparent);color:inherit;font:inherit;font-size:12.5px;transition:border-color .15s}
-.dsh-au-search{padding:4px 8px;border-radius:8px;border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.32));background:var(--dsw-alias-bg-layer-2,transparent);color:inherit;font:inherit;font-size:12.5px;transition:border-color .15s}
-.dsh-au-input:focus,.dsh-au-select:focus,.dsh-au-search:focus,.dsh-au-url:focus{outline:none;border-color:var(--dsw-alias-state-business-primary,#4d6bfe)}
+/* 输入类：纸面 + 描边；聚焦时描边加深并加一圈光晕 */
+.dsh-au-input,.dsh-au-select,.dsh-au-url,.dsh-au-search{font:inherit;color:var(--au-ink);
+  border:1px solid var(--au-line-2);border-radius:var(--au-radius-sm);
+  background:var(--au-paper);transition:border-color .15s,box-shadow .15s}
+.dsh-au-input{width:96px;padding:4px 8px;font-size:13px;text-align:right}
+.dsh-au-select{padding:4px 8px;font-size:13px;min-width:132px}
+.dsh-au-url{width:240px;max-width:100%;padding:4px 8px;font-size:12.5px}
+.dsh-au-search{padding:5px 9px;font-size:12.5px}
+.dsh-au-input:focus,.dsh-au-select:focus,.dsh-au-search:focus,.dsh-au-url:focus{outline:none;
+  border-color:var(--au-line-3);box-shadow:0 0 0 3px color-mix(in srgb,var(--au-blue) 18%,transparent)}
 .dsh-au-input:disabled,.dsh-au-select:disabled{opacity:.55}
 
+/* 按钮：次按钮是「带底色 + 描边」的胶囊，主按钮实心墨色——市场就是这么分的 */
 .dsh-au-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.dsh-au-btn{display:inline-flex;align-items:center;gap:4px;padding:4px 11px;border-radius:8px;border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.32));background:transparent;color:inherit;font:inherit;font-size:12.5px;cursor:pointer;transition:background .15s,border-color .15s,opacity .15s}
-.dsh-au-btn:hover:not(:disabled){background:var(--dsw-alias-bg-mask-2,rgba(128,128,128,.12))}
-.dsh-au-btn:active:not(:disabled){background:var(--dsw-alias-bg-mask-3,rgba(128,128,128,.18))}
-.dsh-au-btn:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#4d6bfe);outline-offset:1px}
-.dsh-au-btn:disabled{opacity:.5;cursor:default}
-.dsh-au-primary{background:var(--dsw-alias-button-primary-fill,#4d6bfe);border-color:transparent;color:var(--dsw-alias-label-primary-foreground,#fff);font-weight:500}
-.dsh-au-primary:hover:not(:disabled){background:color-mix(in oklch,var(--dsw-alias-button-primary-fill,#4d6bfe),black 8%)}
-.dsh-au-primary:active:not(:disabled){background:color-mix(in oklch,var(--dsw-alias-button-primary-fill,#4d6bfe),black 14%)}
+.dsh-au-btn{display:inline-flex;align-items:center;justify-content:center;gap:4px;
+  min-height:28px;padding:4px 12px;border-radius:999px;border:1px solid var(--au-line-2);
+  background:color-mix(in srgb,var(--au-blue) 7%,var(--au-paper));color:var(--au-ink);
+  font:inherit;font-size:12.5px;font-weight:500;line-height:1.4;cursor:pointer;white-space:nowrap;
+  box-shadow:0 1px 2px color-mix(in srgb,#000 8%,transparent);
+  transition:background .15s,border-color .15s,opacity .15s}
+.dsh-au-btn:hover:not(:disabled){background:color-mix(in srgb,var(--au-blue) 13%,var(--au-paper));border-color:var(--au-line-3)}
+.dsh-au-btn:active:not(:disabled){background:color-mix(in srgb,var(--au-blue) 20%,var(--au-paper))}
+.dsh-au-btn:focus-visible{outline:2px solid var(--au-blue);outline-offset:2px}
+.dsh-au-btn:disabled{opacity:.5;cursor:default;box-shadow:none}
+.dsh-au-primary{background:var(--au-ink);border-color:transparent;font-weight:600;
+  /* 前景取「纸面」而不是宿主的 label-primary-foreground：ink 与 paper 永远是反极性的两枚，
+   亮色是深底白字、暗色是浅底深字，不依赖宿主有没有定义 foreground 那个 token。 */
+  color:var(--dsw-alias-bg-layer-1,#fff)}
+.dsh-au-primary:hover:not(:disabled),.dsh-au-primary:active:not(:disabled){opacity:.88;background:var(--au-ink)}
 
-.dsh-au-check{flex:0 0 auto;width:16px;height:16px;margin:2px 0 0;cursor:pointer;accent-color:var(--dsw-alias-state-business-primary,#4d6bfe)}
+.dsh-au-check{flex:0 0 auto;width:16px;height:16px;margin:2px 0 0;cursor:pointer;accent-color:var(--au-blue)}
 .dsh-au-check:disabled{cursor:default;opacity:.5}
 
 .dsh-au-scroll{display:flex;flex-direction:column;gap:6px;max-height:264px;overflow-y:auto;padding-right:4px}
-.dsh-au-pkglist{display:flex;flex-direction:column;gap:1px;max-height:240px;overflow:auto;border:1px solid var(--dsw-alias-border-l1,rgba(128,128,128,.22));border-radius:10px;padding:4px}
-.dsh-au-pkgrow{display:flex;align-items:center;gap:8px;padding:3px 6px;border-radius:6px;cursor:pointer}
-.dsh-au-pkgrow:hover{background:var(--dsw-alias-bg-mask-1,rgba(128,128,128,.08))}
+.dsh-au-pkglist{display:flex;flex-direction:column;gap:1px;max-height:240px;overflow:auto;
+  border:1px solid var(--au-line);border-radius:var(--au-radius-md);padding:4px;background:var(--au-paper)}
+.dsh-au-pkgrow{display:flex;align-items:center;gap:8px;padding:4px 7px;border-radius:var(--au-radius-sm);cursor:pointer;transition:background .15s}
+.dsh-au-pkgrow:hover{background:var(--au-hover)}
 .dsh-au-pkgname{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.dsh-au-pkgver{flex:0 0 auto;margin-left:auto;font-size:11px;color:var(--dsw-alias-label-caption,rgba(128,128,128,.85));font-variant-numeric:tabular-nums}
-.dsh-au-log{margin:0;padding:8px 10px;border-radius:10px;border:1px solid var(--dsw-alias-border-l1,rgba(128,128,128,.22));background:var(--dsw-alias-bg-layer-2,rgba(128,128,128,.06));font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;line-height:1.6;max-height:200px;overflow:auto;white-space:pre-wrap;word-break:break-word}
-.dsh-au-logtime{color:var(--dsw-alias-label-caption,rgba(128,128,128,.8));font-variant-numeric:tabular-nums}
+.dsh-au-pkgver{flex:0 0 auto;margin-left:auto;font-size:11px;color:var(--au-caption);font-variant-numeric:tabular-nums}
+.dsh-au-log{margin:0;padding:9px 11px;border-radius:var(--au-radius-md);border:1px solid var(--au-line);
+  background:var(--au-surface);color:var(--au-ink);
+  font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;line-height:1.6;
+  max-height:200px;overflow:auto;white-space:pre-wrap;word-break:break-word}
+.dsh-au-logtime{color:var(--au-caption);font-variant-numeric:tabular-nums}
 .dsh-au-logtext{color:inherit}
 
 /* 版本管理：一行版本 = 版本号 + 标记 + 右侧动作。 */
 .dsh-au-vhead{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap}
-.dsh-au-vlist{display:flex;flex-direction:column;gap:2px;max-height:300px;overflow:auto;border:1px solid var(--dsw-alias-border-l1,rgba(128,128,128,.22));border-radius:10px;padding:4px;margin-top:2px}
-.dsh-au-vrow{display:flex;align-items:center;gap:8px;padding:3px 6px;border-radius:6px;min-width:0}
-.dsh-au-vrow:hover{background:var(--dsw-alias-bg-mask-1,rgba(128,128,128,.08))}
-.dsh-au-vnum{flex:0 0 auto;min-width:92px;font-variant-numeric:tabular-nums;font-size:12.5px}
-.dsh-au-vact{flex:0 0 auto;margin-left:auto}
-.dsh-au-dim{color:var(--dsw-alias-label-caption,rgba(128,128,128,.85));font-size:11.5px}
-.dsh-au-bad{color:var(--dsw-alias-state-error-primary,#d9534f);font-size:11.5px}
-.dsh-au-pivot{flex:0 0 auto;font-size:11px;line-height:1.6;padding:0 7px;border-radius:999px;border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.28));color:var(--dsw-alias-label-secondary,inherit)}
-.dsh-au-link{color:inherit;text-decoration:none;border-bottom:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.4));padding-bottom:1px;transition:color .15s,border-color .15s}
-.dsh-au-link:hover{color:var(--dsw-alias-state-business-primary,#4d6bfe);border-color:currentColor}
+.dsh-au-vlist{display:flex;flex-direction:column;gap:2px;max-height:300px;overflow:auto;
+  border:1px solid var(--au-line);border-radius:var(--au-radius-md);padding:4px;margin-top:2px;background:var(--au-paper)}
+.dsh-au-vrow{display:flex;align-items:center;gap:8px;padding:4px 7px;border-radius:var(--au-radius-sm);min-width:0;transition:background .15s}
+.dsh-au-vrow:hover{background:var(--au-hover)}
+.dsh-au-vnum{flex:0 0 auto;min-width:92px;font-variant-numeric:tabular-nums;font-size:12.5px;font-weight:600;color:var(--au-ink)}
+.dsh-au-vact{flex:0 0 auto;margin-left:auto;display:flex;align-items:center;gap:6px}
+.dsh-au-dim{color:var(--au-caption);font-size:11.5px}
+.dsh-au-bad{color:color-mix(in srgb,var(--au-err) 72%,var(--au-ink));font-size:11.5px;font-weight:600}
+.dsh-au-pivot{flex:0 0 auto;font-size:11px;font-weight:600;line-height:1.7;padding:0 8px;border-radius:999px;
+  border:1px solid var(--au-line-2);color:var(--au-slate);background:var(--au-surface)}
+.dsh-au-link{color:inherit;text-decoration:none;border-bottom:1px solid var(--au-line-2);padding-bottom:1px;transition:color .15s,border-color .15s}
+.dsh-au-link:hover{color:var(--au-blue);border-color:currentColor}
 .dsh-au-linkext{margin-left:3px;opacity:.5}
 
-/* 通知卡：照 dsh-cost-meter 的「峰/谷切换提醒」做。
- * 那张卡是「圆点徽标 + 标题 + 正文 + 右对齐按钮」，并按事件换主色；
- * 这里同一结构用于「发现可更新」，主色取 business 蓝，边框和投影都走主题。 */
-/* ── Star 条：照 dsh-free-search，整条是链接，右侧琥珀色 CTA ── */
-.dsh-au-star{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:9px 12px;border-radius:10px;border:1px solid var(--dsw-alias-border-l1,rgba(0,0,0,.08));background:rgba(255,196,0,.07);color:inherit;text-decoration:none;font-size:12.5px;line-height:1.4;transition:background .15s}
-.dsh-au-star:hover{background:rgba(255,196,0,.16)}
-.dsh-au-star:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#4d6bfe);outline-offset:1px}
+/* 通知卡：照 dsh-cost-meter 的「峰/谷切换提醒」做，色调换成市场那套。 */
+.dsh-au-star{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 13px;border-radius:12px;
+  border:1px solid color-mix(in srgb,var(--au-warn) 45%,var(--au-line));
+  background:color-mix(in srgb,var(--au-warn) 12%,var(--au-paper));color:inherit;text-decoration:none;
+  font-size:12.5px;line-height:1.4;transition:background .15s,border-color .15s}
+.dsh-au-star:hover{background:color-mix(in srgb,var(--au-warn) 22%,var(--au-paper));border-color:color-mix(in srgb,var(--au-warn) 65%,transparent)}
+.dsh-au-star:focus-visible{outline:2px solid var(--au-blue);outline-offset:2px}
 .dsh-au-starIcon{font-size:15px;line-height:1}
-.dsh-au-starCta{margin-left:auto;color:#8a6d00;font-weight:600;white-space:nowrap}
-@media (prefers-color-scheme:dark){.dsh-au-star{border-color:rgba(255,255,255,.14);background:rgba(255,196,0,.09)}.dsh-au-starCta{color:#e8c15a}}
+.dsh-au-starCta{margin-left:auto;color:#7a5200;font-weight:700;white-space:nowrap}
+@media (prefers-color-scheme:dark){.dsh-au-starCta{color:#ffd166}}
 /* ── 关于：两列键值 + 一条分隔线 + 贯穿整行的项目地址 ── */
 .dsh-au-grid2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:2px 22px}
-.dsh-au-kv{display:flex;align-items:baseline;justify-content:space-between;gap:10px;min-width:0;font-size:12.5px;padding:2px 0}
-.dsh-au-kv>span:first-child{color:var(--dsw-alias-label-secondary,rgba(0,0,0,.65));flex:0 0 auto}
+.dsh-au-kv{display:flex;align-items:baseline;justify-content:space-between;gap:10px;min-width:0;font-size:12.5px;padding:3px 0}
+.dsh-au-kv>span:first-child{color:var(--au-slate);flex:0 0 auto}
 .dsh-au-kv>span:last-child,.dsh-au-kv>a{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.dsh-au-rule{height:1px;background:var(--dsw-alias-border-l1,rgba(128,128,128,.18));margin:4px 0}
+.dsh-au-rule{height:1px;background:var(--au-line);margin:4px 0}
 /* ── 列表：行更紧、悬停底色；记录单行 ── */
 .dsh-au-plist{display:flex;flex-direction:column;max-height:340px;overflow:auto}
-.dsh-au-plist>.dsh-au-row{padding:5px 2px;border-radius:6px}
-.dsh-au-plist>.dsh-au-row:hover{background:var(--dsw-alias-bg-mask-1,rgba(0,0,0,.04))}
+.dsh-au-plist>.dsh-au-row{padding:6px 3px;border-radius:var(--au-radius-sm);transition:background .15s}
+.dsh-au-plist>.dsh-au-row:hover{background:var(--au-hover)}
 .dsh-au-rec{display:flex;flex-direction:column;max-height:200px;overflow:auto}
-.dsh-au-rec>.dsh-au-row{padding:5px 2px;border-radius:6px}
-.dsh-au-rec>.dsh-au-row:hover{background:var(--dsw-alias-bg-mask-1,rgba(0,0,0,.04))}
+.dsh-au-rec>.dsh-au-row{padding:6px 3px;border-radius:var(--au-radius-sm);transition:background .15s}
+.dsh-au-rec>.dsh-au-row:hover{background:var(--au-hover)}
 
-.dsh-au-toast{--au-toast-accent:var(--dsw-alias-state-business-primary,#4d6bfe);position:fixed;right:16px;bottom:16px;z-index:2147483000;display:flex;flex-direction:column;gap:9px;box-sizing:border-box;width:340px;max-width:calc(100vw - 32px);padding:14px 16px;border-radius:14px;border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.28));background:var(--dsw-alias-bg-layer-2,var(--dsw-alias-toast-bg,#f7f7f8));color:var(--dsw-alias-label-primary,#1f2328);box-shadow:0 14px 36px #00000038;font:13px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;animation:dsh-au-in .22s cubic-bezier(.2,.8,.2,1)}
+.dsh-au-toast{--au-toast-accent:var(--au-blue,#2f6bff);position:fixed;right:16px;bottom:16px;z-index:2147483000;display:flex;flex-direction:column;gap:9px;box-sizing:border-box;width:340px;max-width:calc(100vw - 32px);padding:14px 16px;border-radius:16px;
+  /* 和市场卡片同一套语言：纸面 + 描边 + 硬偏移投影；这里的变量不依赖 .dsh-au-wrap，浮层不在它的子树里 */
+  border:1px solid var(--dsw-alias-border-l3,rgba(20,40,75,.24));
+  background:var(--dsw-alias-bg-layer-1,#fff);
+  color:var(--dsw-alias-label-primary,#14284b);
+  box-shadow:0 4px 0 var(--dsw-alias-border-l2,rgba(20,40,75,.18)),0 16px 36px #00000024;
+  font:13px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;animation:dsh-au-in .22s cubic-bezier(.2,.8,.2,1)}
 .dsh-au-toast-badge{display:inline-flex;align-items:center;gap:6px;font-size:11px;font-weight:600;letter-spacing:.4px;text-transform:uppercase;color:var(--au-toast-accent)}
 .dsh-au-toast-badge:before{content:"";width:8px;height:8px;border-radius:50%;background:currentColor;box-shadow:0 0 0 4px color-mix(in srgb,currentColor 16%,transparent);flex:0 0 auto}
 .dsh-au-toast-head{display:flex;align-items:flex-start;gap:8px}
@@ -2079,9 +2143,9 @@ window.__ModuleLoader__.load({
         const { ok, payload } = await post('run', { mode, names: names ?? [], fresh: fresh === true, force: force === true })
         if (!ok) setHint(T.versionsFail)
         else if (payload?.started === false) setHint(payload?.reason || T.running)
-        // 后端现在不等整轮跑完就回话（一轮可能好几分钟），所以「已开始」而不是「已完成」。
-        // 结果看「上一次」卡片，它按进度轮询。
-        else setHint(payload?.started === true ? T.runStarted : T.runDone)
+        // 后端不等整轮跑完就回话（一轮可能好几分钟）：这里只确认请求被受理，
+        // 实际结果看「上一次」卡片，它按进度轮询。不再额外提示「已开始」。
+        else setHint(T.runDone)
         setBusy('')
         await reload()
       }, [busy, post, reload])
