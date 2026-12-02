@@ -20,6 +20,16 @@
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/feature-3-zh-CN-dark.svg"><img src="docs/assets/feature-3-zh-CN-light.svg" width="260" alt="就地生效: 不用重启"></picture>
 </p>
 
+## 功能一览
+
+- **定时检查**：分钟间隔 / 小时 / 天 / 每日四种节奏，启动即查、会话忙时自动让开、失败按抑制时长避让。
+- **版本管理**：列出全部可装版本，按宿主兼容性预检标红装不上的版本，任意版本一键切换、按历史一键回滚。
+- **逐版说明**：每个版本行可展开查看该版的更新说明（CHANGELOG 或 GitHub Release），点开才请求，不占 API 配额。
+- **装前备份**：每次升级前把旧版本目录整份备份，可一键恢复；备份、更新记录、运行日志按保留期自动清理。
+- **健康体检**：多重更新器、补丁条目冲突、工具名冲突、目录缺失四类提示，可按条忽略、随时恢复。
+- **安全兜底**：动手前留 profile 快照，串行安装后回读磁盘版本，装失败自动把包救回，兼容性预检在卸载 bundle 之前完成。
+- **一键卸载**：版本页直接删除插件，与安装同一条通道、同一把锁。
+
 ## 开始使用
 
 在插件页安装，填仓库地址：
@@ -31,7 +41,7 @@ https://github.com/CalmSun/dsh-aupdate
 或者用命令行装到指定的 profile：
 
 ```sh
-dsh plugin --profile desktop add dsh-aupdate@0.9.10
+dsh plugin --profile desktop add dsh-aupdate@0.9.11
 ```
 
 装完重启 DSH 一次（宿主半边需要新一世代才加载），之后在插件页 `dsh-aupdate` 那一行里改设置。
@@ -41,7 +51,7 @@ dsh plugin --profile desktop add dsh-aupdate@0.9.10
 
 | 项目 | 当前依据 |
 | --- | --- |
-| 源码版本 | `0.9.10` · 以 [package.json](package.json) 为准 |
+| 源码版本 | `0.9.11` · 以 [package.json](package.json) 为准 |
 | 分发方式 | `npm` · [Releases](https://github.com/CalmSun/dsh-aupdate/releases) |
 | DSH 兼容声明 | `engines.dsh: >=0.2.0-rc.1` |
 | 宿主 Node.js | 不单独声明，跟随宿主 |
