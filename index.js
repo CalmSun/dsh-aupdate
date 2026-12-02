@@ -192,6 +192,8 @@ function makeLogTemplates(lang) {
     snapshotTaken: (dir, files) => (zh ? `已留快照 ${dir}（${list(files)}）` : `Snapshot saved to ${dir} (${list(files)})`),
     snapshotFailed: (msg) => (zh ? `留快照失败：${msg}` : `Snapshot failed: ${msg}`),
     tookOverLock: (minutes) => (zh ? `接管了一个已挂 ${minutes} 分钟的安装锁` : `Took over an install lock left for ${minutes} min`),
+    tookOverDeadLock: (pid, minutes) => (zh ? `接管了一个死进程（${pid}）留下的安装锁${typeof minutes === 'number' ? '，挂了 ' + minutes + ' 分钟' : ''}` : `Took over an install lock left by dead process ${pid}`),
+    conflictIgnored: (key, action) => (zh ? `${action === 'undo' ? '恢复' : '忽略'}了冲突提示 ${key}` : `${action === 'undo' ? 'Restored' : 'Ignored'} conflict hint ${key}`),
     install: (name, target, ok, detail) => (zh
       ? `安装 ${name}@${target} → ${ok ? '成功' : '失败：' + (detail || '')}`
       : `Installed ${name}@${target} → ${ok ? 'ok' : 'failed: ' + (detail || '')}`),
@@ -621,6 +623,9 @@ const OVERRIDEABLE = [
   'maxPerCycle', 'sessionIdleMinutes',
   // 更新记录 / 运行日志 / 快照的保留期限（天）。0 = 永不清理。
   'historyRetentionDays', 'logRetentionDays',
+  // 被用户忽略的冲突提示：按「类型 + 涉及包名」存，忽略的是这条结论，
+  // 而不是那个包——同一个包在别的检查里出问题仍然要报。
+  'conflictIgnore',
 ]
 
 /** 四种调度模式。minutes 是原来的「间隔 N 分钟」，其余照抄竞品。 */
@@ -701,6 +706,12 @@ function writeOverrides(patch) {
     if (patch === null || typeof patch !== 'object' || patch[key] === undefined) continue
     const raw = patch[key]
     if (key === 'exclude') {
+      next[key] = stringList(raw)
+      continue
+    }
+    // 同样是一个字符串数组，必须有专门分支：落到下面的兜底会被丢掉，
+    // 界面上点了「忽略」却什么都没发生。
+    if (key === 'conflictIgnore') {
       next[key] = stringList(raw)
       continue
     }
@@ -857,6 +868,8 @@ function settingsOf(config) {
     // 更新记录 / 运行日志的保留天数。0 = 永不清理，默认 3 天。
     historyRetentionDays: retentionOf(config, 'historyRetentionDays', 3),
     logRetentionDays: retentionOf(config, 'logRetentionDays', 3),
+    // 用户手动忽略掉的冲突结论。存成稳定的字符串键，界面上有「恢复」入口。
+    conflictIgnore: stringList(config?.conflictIgnore),
     // 说明：这两个键不进 Config schema（见 OVERRIDEABLE 上的注释），
     // 所以只能通过设置页/覆盖层改，改坏了不会影响插件加载。
   }
@@ -2207,6 +2220,17 @@ function healthOf(profileDir, settings) {
  * 启发式冲突检测。结果里每一项都带 kind 和 confidence，界面按提示呈现，
  * 不把启发式说成宿主确认的冲突。
  */
+/**
+ * 一条冲突结论的稳定标识。
+ *
+ * 界面上的「忽略」按这个键存：同一种类型、涉及同一批包，才算同一条。
+ * 参与包名排序后拼接，避免「忽略」在不同机器上对不上号。
+ */
+function conflictKey(item) {
+  const names = Array.isArray(item.names) ? item.names.slice().sort() : []
+  return String(item.kind ?? '') + '|' + names.join(',')
+}
+
 function conflictsOf(profileDir, settings) {
   const hints = []
   try {
@@ -2221,20 +2245,33 @@ function conflictsOf(profileDir, settings) {
     if (managers.length > 1) {
       hints.push({ kind: 'multiple-managers', confidence: 'heuristic', names: managers, detail: '同为更新/市场类插件，功能重叠，建议只保留一个' })
     }
-    // 2) 两个包声明了同一个 dsh.bundle.patch 路径，宿主会加载两份补丁。
-    const patches = new Map()
+    // 2) 两个包在补丁里挂载了同一个条目 id。
+    //
+    // 不能比补丁的文件名：dsh.bundle.patch 是相对各个包自己目录的，
+    // 人人都有一个 cordis.patch.yml，那是常态不是冲突（第一版就是栽在这里，
+    // 21 个包全被列进了同一条提示）。真正会打架的是条目 id——宿主用它区分插件，
+    // 两个包挂同一个 id 才会有一个把另一个顶掉。
+    const entryIds = new Map()
     for (const name of byName.keys()) {
       const local = readJson(join(profileDir, 'node_modules', name, 'package.json'))
       const patch = propOf(propOf(local, 'dsh'), 'bundle')
       const file = typeof patch?.patch === 'string' ? patch.patch : ''
-      if (file !== '') {
-        const key = file.split('/').pop()
-        if (!patches.has(key)) patches.set(key, [])
-        patches.get(key).push(name)
+      if (file === '') continue
+      let text = ''
+      try {
+        text = readFileSync(join(profileDir, 'node_modules', name, file), 'utf8')
+      } catch {
+        continue
+      }
+      for (const match of text.matchAll(/^\s*-?\s*id\s*:\s*['"]?([A-Za-z0-9@/_.-]+)['"]?/gmu)) {
+        const id = match[1]
+        if (!entryIds.has(id)) entryIds.set(id, [])
+        const owners = entryIds.get(id)
+        if (!owners.includes(name)) owners.push(name)
       }
     }
-    for (const [file, names] of patches) {
-      if (names.length > 1) hints.push({ kind: 'duplicate-patch', confidence: 'heuristic', names, detail: file })
+    for (const [id, names] of entryIds) {
+      if (names.length > 1) hints.push({ kind: 'duplicate-patch', confidence: 'heuristic', names, detail: id })
     }
     // 3) 两个包注册了同一个工具名。
     const tools = new Map()
@@ -2256,6 +2293,24 @@ function conflictsOf(profileDir, settings) {
     }
   } catch {}
   return hints
+}
+
+/**
+ * 按用户忽略清单过滤冲突提示。
+ *
+ * 忽略的是「这条结论」，不是那个包：同一个包在别的检查里出问题仍然要报出来。
+ * 已忽略的条目单独返回，界面上给一个「恢复」入口，免得忽略了就再也找不回来。
+ */
+function applyConflictIgnore(hints, settings) {
+  const ignored = new Set(Array.isArray(settings?.conflictIgnore) ? settings.conflictIgnore : [])
+  const kept = []
+  const dropped = []
+  for (const item of hints) {
+    const key = conflictKey(item)
+    if (ignored.has(key)) dropped.push({ ...item, key })
+    else kept.push({ ...item, key })
+  }
+  return { kept, dropped }
 }
 
 /**
@@ -2585,6 +2640,22 @@ function profileLockPath(profileDir) {
   return join(profileDir, '.aupdate-install.lock')
 }
 
+/**
+ * 判断一个进程号还在不在。
+ *
+ * 只用来回答「写这把锁的进程还活着吗」：读不到答案（权限、平台差异）时返回 true，
+ * 宁可保守地让开，也不要因为一次探测失败就把别人正在用的锁抢掉。
+ */
+function pidAlive(pid) {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    // ESRCH = 没有这个进程，这是唯一能确定「已死」的信号。
+    return error?.code !== 'ESRCH'
+  }
+}
+
 function lockHolder(file) {
   try {
     return readFileSync(file, 'utf8').trim().slice(0, 200)
@@ -2602,17 +2673,37 @@ function takeProfileLock(profileDir, now) {
   } catch (error) {
     if (error?.code !== 'EEXIST') return { ok: false, reason: { code: 'lockFailed', args: [oneLine(error?.message ?? error, 160)] } }
   }
-  // 锁已存在：只有确认它过期（持有者崩了）才接管，否则老老实实让开。
+  // 锁已存在：先看写锁的那个进程还在不在，再看过期时间。
+  //
+  // 只按「锁龄 30 分钟」判是不够的：DSH 重启后上一个进程留下的锁还在盘上，
+  // 而它已经死了。这时锁龄可能只有几分钟，按时间判会把更新白白挡半小时，
+  // 日志里只会一直重复「另一个进程正在装」，而那个进程早就不存在了。
   let ageMinutes = null
   try {
     ageMinutes = Math.round((now.getTime() - statSync(file).mtimeMs) / 60000)
   } catch {
     ageMinutes = null
   }
+  const holder = lockHolder(file)
+  const holderPid = Number.parseInt(String(holder).split(/\s+/u)[0] ?? '', 10)
+  const holderDead = Number.isInteger(holderPid) && holderPid > 0 && holderPid !== process.pid && !pidAlive(holderPid)
+  if (holderDead) {
+    // 持有者已经不在：直接接管，并把「为什么接管」写清楚，便于事后核对。
+    try {
+      unlinkSync(file)
+    } catch {}
+    try {
+      writeFileSync(file, stamp + '\n', { encoding: 'utf8', flag: 'wx' })
+      writeLog('tookOverDeadLock', [holderPid, ageMinutes])
+      return { ok: true, file }
+    } catch (error) {
+      return { ok: false, reason: { code: 'lockFailed', args: [oneLine(error?.message ?? error, 160)] } }
+    }
+  }
   if (ageMinutes === null || ageMinutes * 60000 <= LOCK_STALE_MS) {
     return {
       ok: false,
-      reason: { code: 'lockHeld', args: [lockHolder(file), ageMinutes] },
+      reason: { code: 'lockHeld', args: [holder, ageMinutes] },
     }
   }
   try {
@@ -3350,7 +3441,12 @@ function settingsSnapshot(config, ctxRef, lang) {
     backups: listBackups().map((row) => ({ name: row.name, version: row.version, dir: row.dir })),
     // 体检与冲突：确定性的事实直接展示，启发式的项明确标成「提示」。
     health: healthOf(profileDirOf(ctxRef?.ctx ?? null), settings),
-    conflicts: conflictsOf(profileDirOf(ctxRef?.ctx ?? null), settings),
+    conflicts: (() => {
+      const all = conflictsOf(profileDirOf(ctxRef?.ctx ?? null), settings)
+      const split = applyConflictIgnore(all, settings)
+      // ignored 一起给出去：界面上要能显示「已忽略 N 条」并允许逐条恢复。
+      return [...split.kept, ...split.dropped.map((item) => ({ ...item, ignored: true }))]
+    })(),
     // 宿主的插件管理服务：只探测、不调用。这里把本机实际拿到的方法列出来，
     // 用来判断后续能不能用它替代市场自己的安装方案。
     manager: managerProbe(ctxRef),
@@ -3489,6 +3585,28 @@ function registerRoutes(scope, ctxRef) {
           sendJson(res, 200, { ok: true, name: target, version })
           return
         }
+        if (suffix === '/conflicts/ignore') {
+          // 忽略一条冲突结论。忽略的是这条结论，不是那个包：
+          // 同一个包在别的检查里出问题仍然会报出来。
+          const body = await readBody(req)
+          const key = typeof body?.key === 'string' ? body.key : ''
+          const undo = body?.undo === true
+          if (key === '') {
+            sendJson(res, 400, { error: 'missing key' })
+            return
+          }
+          const live = settingsOf(ctxRef.config)
+          const current = live.conflictIgnore.filter((item) => item !== key)
+          const next = undo ? current : [...current, key]
+          const result = writeOverrides({ conflictIgnore: next })
+          if (!result.ok) {
+            sendJson(res, 500, { error: result.error })
+            return
+          }
+          writeLog('conflictIgnored', [key, undo ? 'undo' : 'ignore'])
+          sendJson(res, 200, { ok: true, key, ignored: !undo, settings: settingsSnapshot(ctxRef.config, ctxRef, url.searchParams.get('lang')) })
+          return
+        }
         if (suffix === '/restore') {
           // 从按包备份里把某个版本目录原样搬回 node_modules。
           // 不重新跑 pnpm、不碰网络，比回滚那次安装快得多。
@@ -3612,7 +3730,7 @@ function registerRoutes(scope, ctxRef) {
   }
 }
 
-export { compareVersions, upgradeVerdict, pickRollbackTarget, readHistory, historyPath, distTagFor, cliRunner, dependencyList, installedVersion, registryTags, hotApply, runCycle, settingsOf, readOverrides, writeOverrides, takeProfileLock, releaseProfileLock, sessionAgeMinutes, activityReasons, settingsSnapshot, snapshotProfile, snapshotRoot, pruneSnapshots, nextDelayMinutes, readLogTail, logPath, pruneAll, pruneHistory, pruneLog }
+export { compareVersions, upgradeVerdict, pickRollbackTarget, readHistory, historyPath, distTagFor, cliRunner, dependencyList, installedVersion, registryTags, hotApply, runCycle, settingsOf, readOverrides, writeOverrides, takeProfileLock, releaseProfileLock, sessionAgeMinutes, activityReasons, settingsSnapshot, snapshotProfile, snapshotRoot, pruneSnapshots, nextDelayMinutes, readLogTail, logPath, pruneAll, pruneHistory, pruneLog, conflictsOf, conflictKey, applyConflictIgnore, healthOf, backupPackage, listBackups, pidAlive, looksLikeManager, toolNamesOf }
 
 export function apply(ctx, config) {
   const ctxRef = { ctx, config }

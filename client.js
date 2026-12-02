@@ -192,6 +192,9 @@ window.__ModuleLoader__.load({
         conflictsTitle: '冲突提示',
         conflictsHint: '下列项目由包声明与源码扫描推断，属于提示，不是宿主确认的冲突',
         conflictsNone: '没有发现重叠',
+        conflictIgnore: '忽略这条',
+        conflictRestore: '恢复这条',
+        conflictIgnoredCount: '已忽略 {n} 条',
         conflictMultipleManagers: '装了多个更新/市场类插件',
         conflictDuplicatePatch: '多个包声明了同一个 bundle 补丁',
         conflictDuplicateTool: '多个包注册了同一个工具名',
@@ -439,6 +442,9 @@ window.__ModuleLoader__.load({
         conflictsTitle: 'Conflict hints',
         conflictsHint: 'These are inferred from package declarations and a source scan: hints, not host-confirmed conflicts',
         conflictsNone: 'Nothing overlapping found',
+        conflictIgnore: 'Ignore this',
+        conflictRestore: 'Restore this',
+        conflictIgnoredCount: '{n} ignored',
         conflictMultipleManagers: 'More than one update or market plugin is installed',
         conflictDuplicatePatch: 'Several packages declare the same bundle patch',
         conflictDuplicateTool: 'Several packages register the same tool name',
@@ -2109,6 +2115,7 @@ window.__ModuleLoader__.load({
      */
     function HealthCard(props) {
       useLang()
+      const ignoreConflict = typeof props.onIgnoreConflict === 'function' ? props.onIgnoreConflict : () => {}
       const rows = Array.isArray(props.state?.health) ? props.state.health : []
       const conflicts = Array.isArray(props.state?.conflicts) ? props.state.conflicts : []
       const manager = props.state?.manager
@@ -2148,10 +2155,29 @@ window.__ModuleLoader__.load({
         conflicts.length === 0
           ? h('span', { className: S.status }, T.conflictsNone)
           : h('div', { className: S.rec },
-              conflicts.map((item, i) => h('div', { key: item.kind + ':' + i, className: S.row },
+              conflicts.map((item, i) => h('div', {
+                key: (item.key ?? item.kind) + ':' + i,
+                className: S.row,
+                style: item.ignored === true ? { opacity: '.55' } : null,
+              },
                 h('span', { className: S.hint, style: { flex: '1 1 auto', minWidth: 0 } }, conflictText(item)),
                 h('span', { className: 'dsh-au-badge ' + (item.confidence === 'certain' ? 'err' : 'warn') },
                   item.confidence === 'certain' ? T.healthMissing : T.conflictsTitle),
+                // 忽略的是「这条结论」：被忽略的条目留在列表里但变淡，
+                // 并给出「恢复」入口，免得忽略之后就再也找不回来。
+                item.ignored === true
+                  ? h('button', {
+                      type: 'button',
+                      className: S.btn,
+                      disabled: busy === '',
+                      onClick: () => void ignoreConflict(item.key, true),
+                    }, T.conflictRestore)
+                  : h('button', {
+                      type: 'button',
+                      className: S.btn,
+                      disabled: busy === '' || typeof item.key !== 'string',
+                      onClick: () => void ignoreConflict(item.key, false),
+                    }, T.conflictIgnore),
               )),
             ),
         manager
@@ -2348,6 +2374,19 @@ window.__ModuleLoader__.load({
         setBusy('')
         await reload()
       }, [busy, confirmingUninstall, post, reload])
+
+      // 忽略一条冲突结论。服务端按 key 存，忽略的是这条结论而不是那个包：
+      // 同一个包在别的检查里出问题仍然会报出来。
+      const ignoreConflict = useCallback(async (key, undo) => {
+        if (busy !== '' || typeof key !== 'string' || key === '') return
+        setBusy('conflict')
+        setHint('')
+        const { ok, payload } = await post('conflicts/ignore', { key, undo: undo === true })
+        setHint(ok ? T.conflictIgnoredCount.replace('{n}', '1') : T.versionsFail)
+        setBusy('')
+        if (ok && payload?.settings) setState(payload.settings)
+        else await reload()
+      }, [busy, post, reload])
 
       const runCycle = useCallback(async (mode, names, fresh, force) => {
         if (busy !== '') return
@@ -2592,7 +2631,7 @@ window.__ModuleLoader__.load({
         h(HistoryCard, { state: state, busy: busy !== '', onReload: reload }),
         // 备份与体检紧跟更新记录：它们回答的是同一个问题——「刚才动了什么、现在健不健康」。
         h(BackupCard, { state: state, onReload: reload }),
-        h(HealthCard, { state: state }),
+        h(HealthCard, { state: state, onIgnoreConflict: ignoreConflict }),
         h(LogCard, null),
         h(AboutCard, { version: state?.version, dshVersion: state?.dshVersion }),
         // Star 条在最底下：它不参与操作，读完页面顺手露一下就够了。

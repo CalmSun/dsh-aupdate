@@ -9,7 +9,47 @@
 > `package.json`（是拿前一个提交的状态发布的）。因此它们**没有对应的 git tag 与 Release**，
 > 也不在下面的 `## [x.y.z]` 列表里。要装请用 npm 版本号，或直接装 latest。
 
+## [0.9.3] — 2026-12-02
+
+0.9.3 修两个 0.9.2 带出来的问题：一条假冲突提示，和一个会挡住更新的死锁。
+
+### 修复
+
+- **「多个包声明了同一个 bundle 补丁」是误报**：0.9.2 只比较补丁的**文件名**，
+  而 `dsh.bundle.patch` 是相对各个包自己目录的路径，人人都有一个
+  `cordis.patch.yml`——那是常态不是冲突。实测把本机 21 个包全列进了这一条。
+  现在改为比较补丁里**挂载的条目 id**：宿主用它区分插件，两个包挂同一个 id 才真的会打架。
+  修完后本机只剩 1 条提示（装了多个更新器），那条是有意义的。
+- **死进程留下的安装锁会挡住更新**：`takeProfileLock` 原先只按「锁龄 30 分钟」
+  判断是否接管，从不检查写锁的进程还在不在。DSH 重启后上一个进程留下的锁还在盘上，
+  而它已经死了——锁龄可能只有几分钟，于是更新被白白挡住，日志里只会反复出现
+  「另一个进程正在装」，而那个进程早就不存在了。现在接管前先探测持有者的进程号
+  （`pidAlive`，只用 `process.kill(pid, 0)`，探测不出结果时保守地让开），
+  确认已死就直接接管，并写一条 `tookOverDeadLock` 说明接管原因。
+
+### 新增
+
+- **冲突提示可以逐条忽略**：每条冲突结论带一个稳定标识（类型 + 排序后的包名），
+  点「忽略这条」后它不再出现在列表里；被忽略的条目仍保留在页面底部并变淡，
+  旁边是「恢复这条」，免得忽略之后就再也找不回来。忽略的是**这条结论**而不是那个包——
+  同一个包在别的检查里出问题仍然会报出来。忽略清单存在设置覆盖层（`conflictIgnore`），
+  重启后仍然有效。
+- 新增 `POST /api/dsh-aupdate/conflicts/ignore`（`undo: true` 表示恢复）。
+- 新增日志模板 `tookOverDeadLock`、`conflictIgnored`；新增文案键
+  `conflictIgnore`、`conflictRestore`、`conflictIgnoredCount`（中英各一份）。
+
+### 测试
+
+- 新增 `aupdate-conflict-ignore-test.mjs`（7 个用例）：同文件名不同条目 id 不报冲突、
+  同条目 id 报冲突、详情是条目 id、忽略与恢复、忽略键与包名顺序无关、忽略一条不影响另一条
+- `aupdate-conflicts-test.mjs` 改为直接 import 模块，不再用源码切片提取函数
+  （源文件里新增正则字面量后，切片器会被其中的花括号带偏）
+- `index.js` 的导出列表补上 `conflictsOf`、`conflictKey`、`applyConflictIgnore`、
+  `healthOf`、`backupPackage`、`listBackups`、`pidAlive`、`looksLikeManager`、
+  `toolNamesOf`，测试不必再自己拼装依赖
+
 ## [0.9.2] — 2026-12-02
+
 
 0.9.2 把「更新」这条链路补成闭环：**备得下、看得到、退得回、删得掉**。
 
