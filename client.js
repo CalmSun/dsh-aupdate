@@ -173,6 +173,38 @@ window.__ModuleLoader__.load({
         versionsTotal: '共 {n} 个版本',
         versionsTruncated: '共 {n} 个版本，这里列最近 {m} 个',
         versionsBadClear: '清除记录',
+        backupTitle: '按包备份',
+        backupHint: '每次更新前把旧版本目录整份拷一份，可以直接搬回去，不用重新下载',
+        backupEmpty: '还没有备份',
+        backupOf: '备份 {n} 份',
+        backupRestore: '恢复这一版',
+        backupRestoreConfirm: '确认恢复？',
+        backupRestoreDone: '已从备份恢复到 {v}',
+        backupRestoreFail: '恢复失败',
+        backupNoCli: '找不到 dsh 命令行入口',
+        healthTitle: '插件体检',
+        healthHint: '检查已装插件的 DSH 兼容性、目录是否在盘上、历史加载状态',
+        healthOk: '正常',
+        healthMissing: '目录缺失',
+        healthLoadFailed: '加载失败过',
+        healthIncompatible: 'DSH 不兼容',
+        healthSummary: '{n} 个插件，{bad} 个需要处理',
+        conflictsTitle: '冲突提示',
+        conflictsHint: '下列项目由包声明与源码扫描推断，属于提示，不是宿主确认的冲突',
+        conflictsNone: '没有发现重叠',
+        conflictMultipleManagers: '装了多个更新/市场类插件',
+        conflictDuplicatePatch: '多个包声明了同一个 bundle 补丁',
+        conflictDuplicateTool: '多个包注册了同一个工具名',
+        conflictMissingPackage: 'profile 声明了但目录不在盘上',
+        uninstallTitle: '卸载',
+        uninstallAction: '卸载这个插件',
+        uninstallConfirm: '确认卸载？',
+        uninstallDone: '已卸载 {n}',
+        uninstallFail: '卸载失败',
+        uninstallSelf: '不卸载自己',
+        managerTitle: '宿主插件管理服务',
+        managerAvailable: '可用，探测到 {n} 个方法',
+        managerUnavailable: '宿主没有暴露这个服务，安装仍走 dsh plugin 通道',
         versionsBadClearDone: '已清除记录，可以重试这一版',
         versionsDeferred: '本轮限量，还有 {n} 个排到下一轮',
         versionsCheckInstall: '检查并安装',
@@ -388,6 +420,38 @@ window.__ModuleLoader__.load({
         versionsTotal: '{n} versions',
         versionsTruncated: '{n} versions in total; showing the newest {m}',
         versionsBadClear: 'Clear record',
+        backupTitle: 'Per-package backups',
+        backupHint: 'The old version directory is copied before every update, so it can be moved back without downloading again',
+        backupEmpty: 'No backups yet',
+        backupOf: '{n} backup(s)',
+        backupRestore: 'Restore this version',
+        backupRestoreConfirm: 'Restore?',
+        backupRestoreDone: 'Restored {v} from backup',
+        backupRestoreFail: 'Restore failed',
+        backupNoCli: 'dsh CLI entry not found',
+        healthTitle: 'Plugin health',
+        healthHint: 'Checks DSH compatibility, whether the directory is on disk, and past load failures',
+        healthOk: 'OK',
+        healthMissing: 'Missing',
+        healthLoadFailed: 'Failed to load',
+        healthIncompatible: 'Incompatible with DSH',
+        healthSummary: '{n} plugins, {bad} need attention',
+        conflictsTitle: 'Conflict hints',
+        conflictsHint: 'These are inferred from package declarations and a source scan: hints, not host-confirmed conflicts',
+        conflictsNone: 'Nothing overlapping found',
+        conflictMultipleManagers: 'More than one update or market plugin is installed',
+        conflictDuplicatePatch: 'Several packages declare the same bundle patch',
+        conflictDuplicateTool: 'Several packages register the same tool name',
+        conflictMissingPackage: 'Declared in the profile but missing on disk',
+        uninstallTitle: 'Uninstall',
+        uninstallAction: 'Uninstall this plugin',
+        uninstallConfirm: 'Uninstall?',
+        uninstallDone: 'Uninstalled {n}',
+        uninstallFail: 'Uninstall failed',
+        uninstallSelf: 'Not uninstalling itself',
+        managerTitle: 'Host plugin manager service',
+        managerAvailable: 'Available; {n} methods found',
+        managerUnavailable: 'The host does not expose this service; installing still uses the dsh plugin channel',
         versionsBadClearDone: 'Record cleared; this version can be retried',
         versionsDeferred: 'Capped this cycle; {n} left for the next round',
         versionsCheckInstall: 'Check and install',
@@ -1965,6 +2029,139 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /**
+     * 「按包备份」：每个包留过的版本目录，可以直接搬回去。
+     *
+     * 和「更新记录」的回滚不同：回滚是再装一次（走 pnpm、走网络），
+     * 这里是把备份目录原样覆盖回去，更快也不依赖源。
+     * 恢复仍要确认一次：它会替换磁盘上的包，不是只读操作。
+     */
+    function BackupCard(props) {
+      useLang()
+      const [restoring, setRestoring] = useState('')
+      const [confirming, setConfirming] = useState('')
+      const [hint, setHint] = useState('')
+      const rows = Array.isArray(props.state?.backups) ? props.state.backups : []
+
+      const doRestore = async (name, version) => {
+        const key = name + '@' + version
+        if (restoring !== '') return
+        if (confirming !== key) { setConfirming(key); setHint(''); return }
+        setConfirming('')
+        setRestoring(key)
+        setHint('')
+        try {
+          const response = await fetch(endpoint('restore') + langQuery(), {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', accept: 'application/json' },
+            body: JSON.stringify({ name, version }),
+          })
+          const payload = await response.json().catch(() => null)
+          setHint(response.ok ? T.backupRestoreDone.replace('{v}', version) : T.backupRestoreFail + ' · ' + (payload?.reason ?? ''))
+          if (typeof props.onReload === 'function') await props.onReload()
+        } catch {
+          setHint(T.backupRestoreFail)
+        } finally {
+          setRestoring('')
+        }
+      }
+
+      // 按包分组：同一个包的几份备份排在一起，名字只出现一次。
+      const groups = []
+      const index = new Map()
+      for (const row of rows) {
+        if (!index.has(row.name)) { index.set(row.name, { name: row.name, versions: [] }); groups.push(index.get(row.name)) }
+        index.get(row.name).versions.push(row.version)
+      }
+
+      return h('div', { className: S.card },
+        h('h3', { className: S.h }, T.backupTitle),
+        h('p', { className: S.hint }, T.backupHint),
+        groups.length === 0
+          ? h('span', { className: S.status }, T.backupEmpty)
+          : h('div', { className: S.rec },
+              groups.map((group) => h('div', { key: group.name, className: S.row },
+                h('div', { className: S.pkgName, style: { flex: '1 1 auto', minWidth: 0 } },
+                  h('span', { title: group.name }, group.name),
+                  h('span', { className: S.hint, style: { marginLeft: '6px' } }, T.backupOf.replace('{n}', String(group.versions.length))),
+                ),
+                h('div', { className: S.vact },
+                  group.versions.map((version) => h('button', {
+                    key: version,
+                    type: 'button',
+                    className: confirming === group.name + '@' + version ? S.btnPrimary : S.btn,
+                    disabled: restoring !== '',
+                    onClick: () => void doRestore(group.name, version),
+                  }, restoring === group.name + '@' + version ? T.running : (confirming === group.name + '@' + version ? T.backupRestoreConfirm : version))),
+                ),
+              )),
+            ),
+        hint ? h('span', { className: S.status }, hint) : null,
+      )
+    }
+
+    /**
+     * 「插件体检」与「冲突提示」。
+     *
+     * 体检只用拿得到的事实：本地 manifest、目录是否在盘上、历史加载失败、engines.dsh。
+     * 冲突是启发式推断（同名工具、同补丁、多个更新器），文案里明确说是提示，
+     * 不把它写成宿主确认的判定。
+     */
+    function HealthCard(props) {
+      useLang()
+      const rows = Array.isArray(props.state?.health) ? props.state.health : []
+      const conflicts = Array.isArray(props.state?.conflicts) ? props.state.conflicts : []
+      const manager = props.state?.manager
+      const bad = rows.filter((row) => row.health !== 'ok').length
+      const label = (health) => health === 'missing' ? T.healthMissing
+        : health === 'loadFailed' ? T.healthLoadFailed
+        : health === 'incompatible' ? T.healthIncompatible
+        : T.healthOk
+      const badge = (health) => health === 'ok' ? 'ok' : health === 'incompatible' ? 'warn' : 'err'
+      const conflictText = (item) => {
+        const head = item.kind === 'multiple-managers' ? T.conflictMultipleManagers
+          : item.kind === 'duplicate-patch' ? T.conflictDuplicatePatch
+          : item.kind === 'duplicate-tool' ? T.conflictDuplicateTool
+          : T.conflictMissingPackage
+        const names = Array.isArray(item.names) ? item.names.join('、') : ''
+        return head + ' · ' + names + (item.detail ? ' · ' + item.detail : '')
+      }
+
+      return h('div', { className: S.card },
+        h('h3', { className: S.h }, T.healthTitle),
+        h('p', { className: S.hint }, T.healthHint),
+        rows.length === 0
+          ? h('span', { className: S.status }, T.healthOk)
+          : h('div', null,
+              h('p', { className: S.note }, T.healthSummary.replace('{n}', String(rows.length)).replace('{bad}', String(bad))),
+              h('div', { className: S.pkgList },
+                rows.map((row) => h('div', { key: row.name, className: S.pkgRow },
+                  h('span', { className: S.pkgName, title: row.name }, row.name),
+                  row.need ? h('span', { className: S.dim, title: row.need }, 'DSH ' + row.need) : null,
+                  h('span', { className: 'dsh-au-badge ' + badge(row.health) }, label(row.health)),
+                  h('span', { className: S.pkgVer }, row.version || '—'),
+                )),
+              ),
+            ),
+        h('h3', { className: S.h }, T.conflictsTitle),
+        h('p', { className: S.hint }, T.conflictsHint),
+        conflicts.length === 0
+          ? h('span', { className: S.status }, T.conflictsNone)
+          : h('div', { className: S.rec },
+              conflicts.map((item, i) => h('div', { key: item.kind + ':' + i, className: S.row },
+                h('span', { className: S.hint, style: { flex: '1 1 auto', minWidth: 0 } }, conflictText(item)),
+                h('span', { className: 'dsh-au-badge ' + (item.confidence === 'certain' ? 'err' : 'warn') },
+                  item.confidence === 'certain' ? T.healthMissing : T.conflictsTitle),
+              )),
+            ),
+        manager
+          ? h('p', { className: S.hint }, T.managerTitle + ' · ' + (manager.available
+              ? T.managerAvailable.replace('{n}', String((manager.methods ?? []).length))
+              : T.managerUnavailable))
+          : null,
+      )
+    }
+
     function VersionsTab() {
       useLang()
       const [state, setState] = useState(null)
@@ -1976,6 +2173,8 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = useState('')
       const [hint, setHint] = useState('')
       const [showSettings, setShowSettings] = useState(false)
+      // 卸载要确认一次：第一次点只改文案，第二次才真的动手。
+      const [confirmingUninstall, setConfirmingUninstall] = useState('')
       const [showSources, setShowSources] = useState(false)
       const [sourceUrl, setSourceUrl] = useState('')
       const [testing, setTesting] = useState('')
@@ -2135,6 +2334,20 @@ window.__ModuleLoader__.load({
         setBusy('')
         await reload()
       }, [busy, post, reload])
+
+      // 最小场景的卸载：用户在这一行明确点了删除，第二次点击才执行。
+      // 不做通用插件管理面板——那是市场插件的定位，做重合了就是冲突。
+      const doUninstall = useCallback(async (name) => {
+        if (busy !== '') return
+        if (confirmingUninstall !== name) { setConfirmingUninstall(name); setHint(''); return }
+        setConfirmingUninstall('')
+        setBusy(name)
+        setHint('')
+        const { ok, payload } = await post('uninstall', { name })
+        setHint(ok ? T.uninstallDone.replace('{n}', name) : T.uninstallFail + ' · ' + (payload?.reason || ''))
+        setBusy('')
+        await reload()
+      }, [busy, confirmingUninstall, post, reload])
 
       const runCycle = useCallback(async (mode, names, fresh, force) => {
         if (busy !== '') return
@@ -2307,6 +2520,16 @@ window.__ModuleLoader__.load({
                       item.version === '' ? h('span', { className: S.pivot }, T.pkgsNotInstalled) : null,
                       next !== undefined ? h('span', { className: S.pivot }, T.versionsUpgradable) : null,
                       h('button', { type: 'button', className: S.btn, onClick: () => void openVersions(item.name) }, expanded ? T.versionsHide : T.versionsShow),
+                      // 卸载只在这台宿主自己装过、且不是本插件自己的行上出现：
+                      // 它是最小场景（用户明确点删除），不是通用插件管理面板。
+                      item.name !== 'dsh-aupdate'
+                        ? h('button', {
+                            type: 'button',
+                            className: confirmingUninstall === item.name ? S.btnPrimary : S.btn,
+                            disabled: busy !== '',
+                            onClick: () => void doUninstall(item.name),
+                          }, confirmingUninstall === item.name ? T.uninstallConfirm : T.uninstallAction)
+                        : null,
                     ),
                     expanded
                       ? listed === undefined
@@ -2367,6 +2590,9 @@ window.__ModuleLoader__.load({
               ),
         ),
         h(HistoryCard, { state: state, busy: busy !== '', onReload: reload }),
+        // 备份与体检紧跟更新记录：它们回答的是同一个问题——「刚才动了什么、现在健不健康」。
+        h(BackupCard, { state: state, onReload: reload }),
+        h(HealthCard, { state: state }),
         h(LogCard, null),
         h(AboutCard, { version: state?.version, dshVersion: state?.dshVersion }),
         // Star 条在最底下：它不参与操作，读完页面顺手露一下就够了。

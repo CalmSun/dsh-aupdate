@@ -9,7 +9,55 @@
 > `package.json`（是拿前一个提交的状态发布的）。因此它们**没有对应的 git tag 与 Release**，
 > 也不在下面的 `## [x.y.z]` 列表里。要装请用 npm 版本号，或直接装 latest。
 
+## [0.9.2] — 2026-12-02
+
+0.9.2 把「更新」这条链路补成闭环：**备得下、看得到、退得回、删得掉**。
+
+### 新增
+
+- **按包备份与恢复**：每次安装前把旧版本目录整份拷到
+  `~/.dsh/aupdate-backups/<包名>/<版本>/`，每个包只留最近 3 份。
+  它与原来的 manifest 快照是两件事：快照存「profile 当时的配置现场」，
+  按包备份存「这个包当时的完整内容」。恢复走 `POST /restore`，直接把目录覆盖回去，
+  不重跑 pnpm、不碰网络，比回滚那次安装快得多；恢复后照样回读磁盘版本确认，
+  再走一次热加载。本机 profile 用 `nodeLinker: hoisted`，包目录是真实目录而不是
+  软链，所以整目录复制就是有效备份。
+- **插件体检**：列出每个已装插件的已装版本、`engines.dsh` 声明、目录是否在盘上、
+  是否被记为加载失败过，并按「正常 / 目录缺失 / 加载失败过 / DSH 不兼容」分类。
+  这些全部来自本地 manifest 与磁盘事实，不做推测。
+- **冲突提示**：扫描四类重叠——装了多个更新器或市场类插件、多个包声明同一个
+  bundle 补丁、多个包注册同一个工具名、profile 声明了但目录不在盘上。
+  前三类是**启发式**（读包声明与源码），界面明确标注为「提示」；最后一类是确定性事实。
+  包名判定按分段匹配，只认 `update` / `aupdate` / `autoupdate` 这类形式，
+  避免 `restore` 因为含 `store` 被误判。
+- **一键卸载**：版本列表每一行多一个卸载按钮，点两次确认后执行
+  `dsh plugin remove`。只有这一个最小场景，不做通用插件管理面板——
+  那与 dsh-open-market 的定位重合，属于要避开的冲突；本插件也不会卸载自己。
+- **宿主插件管理服务探测**：`/state` 带上 `manager` 字段，列出本机实际能拿到的
+  `pluginManager` 实例与方法名（`listBundles` / `removeBundle` / `setBundleEnabled` 等）。
+  这一步**只探测、不调用**：市场插件的源码显示宿主的插件操作走这个服务，但它的
+  具体签名需要在目标宿主上确认过才能接，不能照抄别家的用法。
+
+### 变更
+
+- `installOne` 在 `canTouch` 之后、执行安装之前调用 `backupPackage`；
+  备份失败只写日志、不拦更新。
+- 新增日志模板 `backupFailed`、`restored`、`restoreRequest`、`uninstalled`、
+  `uninstallRequest`，新增原因模板 `backupMissing`、`restoreFailed`、`restoreMismatch`、
+  `selfUninstall`、`uninstallFailed`、`uninstallIncomplete`，
+  新增中英文案键各 30 条（键对称由自检保证）。
+- 版本页在「更新记录」之后插入「按包备份」与「插件体检」两张卡片。
+
+### 测试
+
+- `aupdate-vanish-restore-test.mjs` 增加一个用例，断言「安装前确实备份了旧版本」
+- 新增 `aupdate-backup-test.mjs`（6 个用例）：备份内容、scoped 包名转义与还原、
+  保留份数上限、重复备份复用、源目录缺失时安全返回
+- 新增 `aupdate-conflicts-test.mjs`（12 个用例）：多更新器、单更新器不误报、
+  同补丁、同工具名、声明缺失判为确定、`link:` 包不参与、名称判定四个边界
+
 ## [0.9.1] — 2026-11-29
+
 
 0.9.1 是**界面风格**的一轮，把插件页和版本管理页的观感对齐到 [dsh-open-market](https://github.com/polang233/dsh-plugin-index)：
 奶白纸面、墨色描边、硬偏移投影、马卡龙底色、实心胶囊徽标和「带底色 + 描边」的次按钮。

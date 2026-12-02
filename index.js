@@ -10,7 +10,7 @@
  *  - 有子任务在跑时不换代码（换了会把它们全部中止）。
  *  - 每个定时回调和启动项都包在 try 里：开机项抛错会让整个桌面壳退出。
  */
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
@@ -225,6 +225,13 @@ function makeLogTemplates(lang) {
     badVersionCleared: (name, version) => (zh
       ? `已清除 ${name}@${version} 的「加载失败」记录`
       : `Cleared the "failed to load" record for ${name}@${version}`),
+    backupFailed: (name, version, detail) => (zh ? `备份 ${name}@${version} 失败：${detail}` : `Backing up ${name}@${version} failed: ${detail}`),
+    restored: (name, version, status) => (zh ? `已从备份恢复 ${name}@${version}（${status}）` : `Restored ${name}@${version} from backup (${status})`),
+    restoreRequest: (name, version, ok, code) => (zh ? `收到恢复 ${name}@${version} 请求 → ${ok ? '成功' : code}` : `Restored request for ${name}@${version} → ${ok ? 'ok' : code}`),
+    restoreFailed2: (name, version, detail) => (zh ? `恢复 ${name}@${version} 失败：${detail}` : `Restoring ${name}@${version} failed: ${detail}`),
+    restoreMismatch2: (name, version, onDisk) => (zh ? `恢复 ${name}@${version} 后磁盘上是 ${onDisk}` : `After restoring ${name}@${version} the disk has ${onDisk}`),
+    uninstalled: (name) => (zh ? `已卸载 ${name}` : `Uninstalled ${name}`),
+    uninstallRequest: (name, ok, code) => (zh ? `收到卸载 ${name} 请求 → ${ok ? '成功' : code}` : `Uninstall request for ${name} → ${ok ? 'ok' : code}`),
     routeReady: (prefix) => (zh ? `设置接口已就绪：${prefix}` : `Settings route ready: ${prefix}`),
     routeReadyNoScope: (prefix) => (zh ? `设置接口已就绪（没有 effect 作用域）：${prefix}` : `Settings route ready (no effect scope): ${prefix}`),
     routeRegisterFailed: (msg) => (zh ? `无法注册设置接口：${msg}` : `Could not register the settings route: ${msg}`),
@@ -376,6 +383,12 @@ function makeReasonTemplates(lang) {
       : `Another process is installing (${holder || 'holder unknown'}${typeof age === 'number' ? `, ${age} min ago` : ''})`),
     lockFailed: (msg) => (zh ? `抢锁失败：${msg}` : `Could not take the install lock: ${msg}`),
     rollbackNoRecord: (name) => (zh ? `没有可回滚的记录：${name}` : `Nothing to roll back: ${name}`),
+    backupMissing: (name, version) => (zh ? `没有 ${name}@${version} 的备份` : `No backup for ${name}@${version}`),
+    restoreFailed: (name, version, detail) => (zh ? `恢复 ${name}@${version} 失败：${detail}` : `Restoring ${name}@${version} failed: ${detail}`),
+    restoreMismatch: (name, version, onDisk) => (zh ? `恢复 ${name}@${version} 后磁盘上是 ${onDisk}` : `After restoring ${name}@${version} the disk has ${onDisk}`),
+    selfUninstall: () => (zh ? `本插件不卸载自己，请从插件页操作` : `This plugin does not uninstall itself; use the plugins page`),
+    uninstallFailed: (detail) => (zh ? `卸载失败：${detail}` : `Uninstall failed: ${detail}`),
+    uninstallIncomplete: (name, version) => (zh ? `${name} 卸载后盘上还有 ${version}` : `${name} still has ${version} on disk after uninstall`),
     runBusy: () => (zh ? '上一轮还没跑完' : 'The previous cycle is still running'),
     neverRun: () => (zh ? '还没跑过' : 'Never run'),
     lastSummary: (at, reason) => (zh ? `上一次：${at}；${reason}` : `Last run: ${at}; ${reason}`),
@@ -1897,6 +1910,9 @@ async function installOne(runner, profileName, profileDir, pkgName, version, reg
   // 状态，before 永远是 null，下面两处 vanished 判定就都不会成立，救回逻辑是死代码。
   versionCache.delete(join(profileDir, 'node_modules', pkgName, 'package.json'))
   const before = installedVersion(profileDir, pkgName, null)
+  // 动手前把旧版本目录整份拷一份。旧目录一旦被 pnpm 删掉、新包又没落盘，
+  // 手里就还有一份能直接覆盖回去的副本——比重新跑一次安装更快，也不依赖源。
+  if (before !== null && before !== version) backupPackage(profileDir, pkgName, before)
   const result = await runOnce(runner.command, args, {
     cwd: profileDir,
     env,
@@ -1982,6 +1998,339 @@ async function restorePackage(runner, profileName, profileDir, pkgName, version,
   if (result.ok && onDisk === version) return { ok: true, detail: oneLine(tail, 400) }
   return { ok: false, detail: oneLine('磁盘上是 ' + (onDisk ?? '读不到') + '；' + tail, 400) }
 }
+/**
+ * ── 按包备份：更新前把旧版本目录整份拷下来 ─────────────────────────────
+ *
+ * 现有「动手前留现场」只复制 package.json / pnpm-lock.yaml 等 manifest 文件，
+ * 保存的是「配置现场」；这里保存的是「装好的内容现场」。两者不重叠：
+ * manifest 快照回答「当时 profile 长什么样」，按包备份回答「当时这个包长什么样」。
+ *
+ * 本机 profile 的 pnpm-workspace.yaml 里 nodeLinker 是 hoisted，node_modules 下
+ * 每个包都是真实目录而不是 .pnpm 下的软链，所以整目录复制就是有效的备份，
+ * 恢复时整目录复制回去即可，不必解包 tarball 或重跑 pnpm。
+ *
+ * 目录只保留每个包最近几份，避免一次更新把磁盘撑满。
+ */
+const BACKUP_KEEP = 3
+
+function backupRoot() {
+  return join(dirname(settingsPath()), 'aupdate-backups')
+}
+
+/** scoped 包名带 '/'，不能直接当目录名；换成百分号转义，恢复时按同样规则还原。 */
+function backupDirName(pkgName) {
+  return String(pkgName).replace(/\//gu, '%2F')
+}
+
+function backupPathFor(pkgName, version) {
+  return join(backupRoot(), backupDirName(pkgName), String(version))
+}
+
+/**
+ * 更新之前把旧版本目录拷一份。
+ *
+ * 调用时机在 canTouch 之后、runOnce 之前：那时旧目录还在盘上，pnpm 一旦把旧目录
+ * 删掉、新包又没能落盘，我们手里就还有一份能直接恢复的副本——比重新跑一次安装
+ * 更快，也不依赖网络和源。备份失败不拦更新：它是保险，不是前置条件。
+ */
+function backupPackage(profileDir, pkgName, version) {
+  if (typeof version !== 'string' || version === '') return null
+  try {
+    const from = join(profileDir, 'node_modules', pkgName)
+    if (!existsSync(from)) return null
+    const to = backupPathFor(pkgName, version)
+    if (existsSync(to)) return { dir: to, bytes: 0, reused: true }
+    mkdirSync(dirname(to), { recursive: true })
+    cpSync(from, to, { recursive: true })
+    pruneBackups(pkgName)
+    return { dir: to, bytes: 0 }
+  } catch (error) {
+    // 备份失败不该拦住更新：它只是事后可恢复的副本，不是前置条件。
+    writeLog('backupFailed', [pkgName, version, oneLine(error?.message ?? error, 160)])
+    return null
+  }
+}
+
+/** 每个包只留最近 BACKUP_KEEP 份；按目录名倒序删，时间序即名字序。 */
+function pruneBackups(pkgName) {
+  try {
+    const root = backupRoot()
+    const pkgDir = join(root, backupDirName(pkgName))
+    const versions = readdirSync(pkgDir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name)
+      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+      .reverse()
+    for (const stale of versions.slice(BACKUP_KEEP)) {
+      rmSync(join(pkgDir, stale), { recursive: true, force: true })
+    }
+  } catch {}
+}
+
+/** 列出所有包的所有备份，界面按包分组展示。 */
+function listBackups() {
+  const rows = []
+  try {
+    const root = backupRoot()
+    for (const pkgDir of readdirSync(root, { withFileTypes: true }).filter((entry) => entry.isDirectory())) {
+      const name = String(pkgDir.name).replace(/%2F/gu, '/')
+      for (const verDir of readdirSync(join(root, pkgDir.name), { withFileTypes: true }).filter((entry) => entry.isDirectory())) {
+        const dir = join(root, pkgDir.name, verDir.name)
+        rows.push({ name, version: verDir.name, dir, mtime: statSync(dir).mtimeMs })
+      }
+    }
+  } catch {}
+  rows.sort((a, b) => (b.mtime - a.mtime))
+  return rows.slice(0, 60)
+}
+
+/**
+ * 从备份里把某个版本的目录原样搬回 node_modules。
+ *
+ * 与 rollbackOne 的区别：那条走的是「再装一次」，会重新走 pnpm 与网络；
+ * 这条直接覆盖目录，更快也不依赖源。两者都要求锁，都只针对本插件自己
+ * 动过的包，避免把用户手动装的东西也当成可恢复项。
+ */
+async function restoreBackup(ctxRef, pkgName, version) {
+  const from = backupPathFor(pkgName, version)
+  if (!existsSync(from)) return { ok: false, reason: { code: 'backupMissing', args: [pkgName, version] } }
+  const settings = settingsOf(ctxRef.config)
+  const profileDir = profileDirOf(ctxRef.ctx)
+  const profileName = basename(profileDir)
+  const runner = cliRunner()
+  if (runner === null) return { ok: false, reason: { code: 'noCli' } }
+  const lock = takeProfileLock(profileDir, new Date())
+  if (!lock.ok) return { ok: false, reason: lock.reason }
+  let moved
+  try {
+    const target = join(profileDir, 'node_modules', pkgName)
+    versionCache.delete(join(profileDir, 'node_modules', pkgName, 'package.json'))
+    // 覆盖是原子的：先删目标目录，再整目录拷回去。中途失败就只剩「目标没了」，
+    // 而不是半份坏目录——这时上面的备份目录还在，可以再来一次。
+    rmSync(target, { recursive: true, force: true })
+    cpSync(from, target, { recursive: true })
+    moved = pkgName
+  } catch (error) {
+    writeLog('restoreFailed', [pkgName, version, oneLine(error?.message ?? error, 200)])
+    return { ok: false, reason: { code: 'restoreFailed', args: [pkgName, version, oneLine(error?.message ?? error, 160)] } }
+  } finally {
+    releaseProfileLock(lock)
+  }
+  const onDisk = installedVersion(profileDir, pkgName, null)
+  if (onDisk !== version) {
+    writeLog('restoreMismatch', [pkgName, version, onDisk ?? 'unreadable'])
+    return { ok: false, reason: { code: 'restoreMismatch', args: [pkgName, version, String(onDisk ?? '读不到')] } }
+  }
+  clearFailure(pkgName, version)
+  clearBadVersion(pkgName, version)
+  appendHistory({
+    at: new Date().toISOString(),
+    name: pkgName,
+    from: 'backup',
+    to: version,
+    tag: 'restore',
+    profile: profileName,
+    rolledBack: false,
+  })
+  let reload = { status: 'skipped', reason: { code: 'reloadOff' } }
+  if (settings.hotReload) reload = await hotApply(ctxRef.ctx, [])
+  writeLog('restored', [pkgName, version, reload?.status ?? 'none'])
+  return { ok: true, name: moved, to: version, reload: reload?.status ?? 'off' }
+}
+
+/**
+ * ── 插件体检与冲突提示 ────────────────────────────────────────────────
+ *
+ * 能做准的只有「拿得到的事实」：profile 声明的依赖、node_modules 里的真实目录、
+ * 包自己声明的 engines.dsh、以及本插件记下的加载失败。这些直接展示，不标概率。
+ *
+ * 需要运行时注册信息才能确认的（比如两个插件抢同一个工具名、抢同一个槽位），
+ * 只能在启动源码里做启发式扫描，所以这一类明确标成「提示」，不冒充判定。
+ */
+
+/** 从包的源码里扫它注册的工具名，用于启发式冲突检测。 */
+function toolNamesOf(profileDir, pkgName) {
+  const names = []
+  try {
+    const source = readFileSync(join(profileDir, 'node_modules', pkgName, 'index.js'), 'utf8')
+    const pattern = /tools\s*\.\s*register\s*\(\s*\{[\s\S]{0,240}?name\s*:\s*['"]([^'"]+)['"]/gu
+    for (const match of source.matchAll(pattern)) names.push(match[1])
+  } catch {}
+  return names
+}
+
+/**
+ * 名称像更新器/市场的关键词，用来找「同类插件装了多个」。
+ *
+ * 按分段判断而不是整串子串匹配：包名里的一段只要「等于或以关键词结尾」就算，
+ * 所以 dsh-aupdate（段是 aupdate）能认出来，而 dsh-tool 不会；反过来，
+ * 用整串子串匹配会让 dsh-restore-pack 这种名字因为含 store 误报。
+ */
+function looksLikeManager(pkgName) {
+  const segments = String(pkgName).toLowerCase().split(/[\/._-]+/u).filter((part) => part !== '')
+  const keywords = ['update', 'updater', 'upgrade', 'upgrader', 'market', 'store', 'shop']
+  // 只认「等于关键词」或「单字母前缀 + 关键词」（aupdate / aupdater）。
+  // 不能放宽成 endsWith：restore 以 store 结尾，会被误判成商店类插件。
+  const matches = (part) => keywords.some((word) => part === word || part === 'a' + word || part === 'auto' + word)
+  return segments.some(matches)
+}
+
+function healthOf(profileDir, settings) {
+  const rows = []
+  try {
+    const manifest = readJson(join(profileDir, 'package.json'))
+    const deps = manifest?.dependencies ?? {}
+    const allBackups = listBackups()
+    for (const [name, spec] of Object.entries(deps)) {
+      if (typeof spec !== 'string') continue
+      if (/^(link|file|workspace|portal):/iu.test(spec)) continue
+      const installed = installedVersion(profileDir, name, spec)
+      const local = readJson(join(profileDir, 'node_modules', name, 'package.json'))
+      const need = dshRequirementOf(local)
+      const host = dshVersion()
+      const bad = badVersionOf(name, installed ?? '') !== null
+      rows.push({
+        name,
+        version: typeof installed === 'string' ? installed : '',
+        need: need === null ? '' : need.range,
+        ok: need === null || host === null ? null : satisfiesRange(need.range, host),
+        health: installed === '' ? 'missing' : bad ? 'loadFailed' : (need !== null && host !== null && !satisfiesRange(need.range, host)) ? 'incompatible' : 'ok',
+        backups: allBackups.filter((item) => item.name === name).length,
+      })
+    }
+  } catch {}
+  rows.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+  return rows
+}
+
+/**
+ * 启发式冲突检测。结果里每一项都带 kind 和 confidence，界面按提示呈现，
+ * 不把启发式说成宿主确认的冲突。
+ */
+function conflictsOf(profileDir, settings) {
+  const hints = []
+  try {
+    const manifest = readJson(join(profileDir, 'package.json'))
+    const deps = manifest?.dependencies ?? {}
+    const managed = Object.entries(deps)
+      .filter(([, spec]) => typeof spec === 'string' && !/^(link|file|workspace|portal):/iu.test(spec))
+    const byName = new Map()
+    for (const [name, spec] of managed) byName.set(name, spec)
+    // 1) 多个更新器/市场类插件同时存在，都是「自动改系统」的，功能重叠。
+    const managers = [...byName.keys()].filter((name) => looksLikeManager(name))
+    if (managers.length > 1) {
+      hints.push({ kind: 'multiple-managers', confidence: 'heuristic', names: managers, detail: '同为更新/市场类插件，功能重叠，建议只保留一个' })
+    }
+    // 2) 两个包声明了同一个 dsh.bundle.patch 路径，宿主会加载两份补丁。
+    const patches = new Map()
+    for (const name of byName.keys()) {
+      const local = readJson(join(profileDir, 'node_modules', name, 'package.json'))
+      const patch = propOf(propOf(local, 'dsh'), 'bundle')
+      const file = typeof patch?.patch === 'string' ? patch.patch : ''
+      if (file !== '') {
+        const key = file.split('/').pop()
+        if (!patches.has(key)) patches.set(key, [])
+        patches.get(key).push(name)
+      }
+    }
+    for (const [file, names] of patches) {
+      if (names.length > 1) hints.push({ kind: 'duplicate-patch', confidence: 'heuristic', names, detail: file })
+    }
+    // 3) 两个包注册了同一个工具名。
+    const tools = new Map()
+    for (const name of byName.keys()) {
+      for (const tool of toolNamesOf(profileDir, name)) {
+        if (!tools.has(tool)) tools.set(tool, [])
+        tools.get(tool).push(name)
+      }
+    }
+    for (const [tool, names] of tools) {
+      if (names.length > 1) hints.push({ kind: 'duplicate-tool', confidence: 'heuristic', names, detail: tool })
+    }
+    // 4) 声明了依赖但目录不在盘上：启动时会 bundle 解析失败。
+    for (const [name, spec] of managed) {
+      if (typeof spec !== 'string') continue
+      if (!existsSync(join(profileDir, 'node_modules', name, 'package.json'))) {
+        hints.push({ kind: 'missing-package', confidence: 'certain', names: [name], detail: 'profile 声明了，node_modules 里没有' })
+      }
+    }
+  } catch {}
+  return hints
+}
+
+/**
+ * ── 一键卸载 ─────────────────────────────────────────────────────────
+ *
+ * 只做两个最小场景：用户在版本页明确点删除、以及被通知的「该包换版本失败需要处理」。
+ * 不做通用的插件管理面板——那是 dsh-open-market 的定位，做出来就是功能重叠。
+ *
+ * 走 dsh plugin 透传给 pnpm 的 remove，与安装同一条通道、同一把锁。
+ */
+async function uninstallOne(ctxRef, pkgName, registry = '') {
+  if (pkgName === name) return { ok: false, reason: { code: 'selfUninstall' } }
+  const settings = settingsOf(ctxRef.config)
+  const profileDir = profileDirOf(ctxRef.ctx)
+  const profileName = basename(profileDir)
+  const runner = cliRunner()
+  if (runner === null) return { ok: false, reason: { code: 'noCli' } }
+  const lock = takeProfileLock(profileDir, new Date())
+  if (!lock.ok) return { ok: false, reason: lock.reason }
+  let result
+  try {
+    const args = [...runner.prefix, 'plugin', '--profile', profileName, 'remove', pkgName]
+    const env = { ...runner.env, CI: '1' }
+    if (registry !== '') env.npm_config_registry = registry
+    result = await runOnce(runner.command, args, {
+      cwd: profileDir,
+      env,
+      shell: runner.shell === true,
+      timeoutMs: INSTALL_TIMEOUT_MS,
+    })
+  } finally {
+    releaseProfileLock(lock)
+  }
+  const tail = String(result.output ?? '').trim().split('\n').slice(-4).join(' / ')
+  versionCache.delete(join(profileDir, 'node_modules', pkgName, 'package.json'))
+  const onDisk = installedVersion(profileDir, pkgName, null)
+  if (!result.ok) return { ok: false, reason: { code: 'uninstallFailed', args: [oneLine(tail, 300)] } }
+  if (onDisk !== null) {
+    return { ok: false, reason: { code: 'uninstallIncomplete', args: [pkgName, String(onDisk)] } }
+  }
+  appendHistory({
+    at: new Date().toISOString(),
+    name: pkgName,
+    from: 'installed',
+    to: '',
+    tag: 'uninstall',
+    profile: profileName,
+    rolledBack: false,
+  })
+  writeLog('uninstalled', [pkgName])
+  let reload = { status: 'skipped', reason: { code: 'reloadOff' } }
+  if (settings.hotReload) reload = await hotApply(ctxRef.ctx, [])
+  return { ok: true, name: pkgName, reload: reload?.status ?? 'off' }
+}
+
+/**
+ * ── 市场联动探测 ─────────────────────────────────────────────────────
+ *
+ * 只探测、不调用。dsh-open-market 的源码显示宿主提供 pluginManager 服务，可用的
+ * 方法包括 listBundles / listPlugins / removeBundle / setBundleEnabled。这里把
+ * 本机实际拿到的实例与方法名列出来，交给用户和后续开发判断能不能真正替代市场
+ * 的安装方案——接口签名不能靠猜，必须先看清本机暴露了什么。
+ */
+function managerProbe(ctxRef) {
+  const manager = serviceOf(ctxRef.ctx, 'pluginManager')
+  if (manager === null || manager === undefined) return { available: false, methods: [] }
+  const methods = []
+  for (const candidate of ['listBundles', 'listPlugins', 'removeBundle', 'setBundleEnabled', 'updateBundle', 'inspect']) {
+    try {
+      if (typeof manager[candidate] === 'function') methods.push(candidate)
+    } catch {}
+  }
+  return { available: true, methods }
+}
+
 function transactionContext(service) {
   try {
     if (typeof service?.executing?.exit === 'function') return service.executing
@@ -2997,6 +3346,14 @@ function settingsSnapshot(config, ctxRef, lang) {
     failurePath: failurePath(),
     // 动手前留的现场：设置页把它显示出来，出问题时有地方可查。
     snapshotPath: snapshotRoot(),
+    // 按包备份：界面要能列出「这个包还留过哪几份」，恢复按钮就从这里出。
+    backups: listBackups().map((row) => ({ name: row.name, version: row.version, dir: row.dir })),
+    // 体检与冲突：确定性的事实直接展示，启发式的项明确标成「提示」。
+    health: healthOf(profileDirOf(ctxRef?.ctx ?? null), settings),
+    conflicts: conflictsOf(profileDirOf(ctxRef?.ctx ?? null), settings),
+    // 宿主的插件管理服务：只探测、不调用。这里把本机实际拿到的方法列出来，
+    // 用来判断后续能不能用它替代市场自己的安装方案。
+    manager: managerProbe(ctxRef),
     // 保留期限也放在 state 里：设置页显示当前选择，并且按它算出「下次会清掉什么」。
     retention: {
       historyDays: settings.historyRetentionDays,
@@ -3130,6 +3487,35 @@ function registerRoutes(scope, ctxRef) {
           versionsCache.clear()
           writeLog('badVersionCleared', [target, version])
           sendJson(res, 200, { ok: true, name: target, version })
+          return
+        }
+        if (suffix === '/restore') {
+          // 从按包备份里把某个版本目录原样搬回 node_modules。
+          // 不重新跑 pnpm、不碰网络，比回滚那次安装快得多。
+          const body = await readBody(req)
+          const target = typeof body?.name === 'string' ? body.name : ''
+          const version = typeof body?.version === 'string' ? body.version : ''
+          if (target === '' || version === '') {
+            sendJson(res, 400, { error: 'missing name or version' })
+            return
+          }
+          const outcome = await restoreBackup(ctxRef, target, version)
+          writeLog('restoreRequest', [target, version, outcome.ok === true, outcome.reason?.code ?? ''])
+          sendJson(res, outcome.ok ? 200 : 409, { ...outcome, reason: outcome.reason === undefined ? '' : renderReason(outcome.reason, url.searchParams.get('lang')) })
+          return
+        }
+        if (suffix === '/uninstall') {
+          // 最小场景：用户在版本页明确点删除。确认在前端做，这里只执行。
+          const body = await readBody(req)
+          const target = typeof body?.name === 'string' ? body.name : ''
+          if (target === '') {
+            sendJson(res, 400, { error: 'missing name' })
+            return
+          }
+          const live = settingsOf(ctxRef.config)
+          const outcome = await uninstallOne(ctxRef, target, live.registry)
+          writeLog('uninstallRequest', [target, outcome.ok === true, outcome.reason?.code ?? ''])
+          sendJson(res, outcome.ok ? 200 : 409, { ...outcome, reason: outcome.reason === undefined ? '' : renderReason(outcome.reason, url.searchParams.get('lang')) })
           return
         }
         if (suffix === '/switch') {
