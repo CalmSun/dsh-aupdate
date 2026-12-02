@@ -162,7 +162,7 @@ const LOG_FIELD_LABELS = {
     allowMajor: '跨大版本', allowPrerelease: '预发布', scheduleMode: '调度方式',
     dailyAt: '每天时刻', everyHours: '每几小时', everyDays: '每几天',
     suppressHours: '失败抑制', maxPerCycle: '单轮上限', sessionIdleMinutes: '会话静默',
-    historyRetentionDays: '更新记录保留', logRetentionDays: '运行日志保留',
+    historyRetentionDays: '更新记录保留', logRetentionDays: '运行日志保留', backupRetentionDays: '按包备份保留',
   },
   en: {
     lang: 'display language', enabled: 'scheduled check', autoApply: 'auto-install',
@@ -172,7 +172,7 @@ const LOG_FIELD_LABELS = {
     scheduleMode: 'schedule', dailyAt: 'time of day', everyHours: 'every N hours',
     everyDays: 'every N days', suppressHours: 'failure suppression', maxPerCycle: 'per-cycle cap',
     sessionIdleMinutes: 'session idle',
-    historyRetentionDays: 'history retention', logRetentionDays: 'log retention',
+    historyRetentionDays: 'history retention', logRetentionDays: 'log retention', backupRetentionDays: 'backup retention',
   },
 }
 
@@ -713,6 +713,15 @@ function writeOverrides(patch) {
     // 界面上点了「忽略」却什么都没发生。
     if (key === 'conflictIgnore') {
       next[key] = stringList(raw)
+      continue
+    }
+    // 保留期限三个键都是数字，走 RETENTION_CHOICES 的取值集合；
+    // 不加这一支会落到「只认布尔」的兜底上被静默丢掉。
+    if (key === 'historyRetentionDays' || key === 'logRetentionDays' || key === 'backupRetentionDays') {
+      const value = typeof raw === 'number' ? raw : Number(raw)
+      if (!Number.isFinite(value)) continue
+      const days = Math.round(value)
+      if (RETENTION_CHOICES.includes(days)) next[key] = days
       continue
     }
     if (key === 'dailyAt') {
@@ -2011,6 +2020,7 @@ async function restorePackage(runner, profileName, profileDir, pkgName, version,
   const tail = String(result.output ?? '').trim().split('\n').slice(-4).join(' / ')
   versionCache.delete(join(profileDir, 'node_modules', pkgName, 'package.json'))
   const onDisk = installedVersion(profileDir, pkgName, null)
+  invalidateScanCache()
   if (result.ok && onDisk === version) return { ok: true, detail: oneLine(tail, 400) }
   return { ok: false, detail: oneLine('磁盘上是 ' + (onDisk ?? '读不到') + '；' + tail, 400) }
 }
@@ -2133,6 +2143,7 @@ async function restoreBackup(ctxRef, pkgName, version) {
     releaseProfileLock(lock)
   }
   const onDisk = installedVersion(profileDir, pkgName, null)
+  invalidateScanCache()
   if (onDisk !== version) {
     writeLog('restoreMismatch', [pkgName, version, onDisk ?? 'unreadable'])
     return { ok: false, reason: { code: 'restoreMismatch', args: [pkgName, version, String(onDisk ?? '读不到')] } }
@@ -2191,12 +2202,13 @@ function looksLikeManager(pkgName) {
   return segments.some(matches)
 }
 
-function healthOf(profileDir, settings) {
+function healthOf(profileDir, settings, backups = null) {
   const rows = []
   try {
     const manifest = readJson(join(profileDir, 'package.json'))
     const deps = manifest?.dependencies ?? {}
-    const allBackups = listBackups()
+    // 备份列表由调用方传进来：scanOf 已经扫过一次，这里再扫一遍是重复劳动。
+    const allBackups = Array.isArray(backups) ? backups : listBackups()
     for (const [name, spec] of Object.entries(deps)) {
       if (typeof spec !== 'string') continue
       if (/^(link|file|workspace|portal):/iu.test(spec)) continue
@@ -2350,6 +2362,7 @@ async function uninstallOne(ctxRef, pkgName, registry = '') {
   const tail = String(result.output ?? '').trim().split('\n').slice(-4).join(' / ')
   versionCache.delete(join(profileDir, 'node_modules', pkgName, 'package.json'))
   const onDisk = installedVersion(profileDir, pkgName, null)
+  invalidateScanCache()
   if (!result.ok) return { ok: false, reason: { code: 'uninstallFailed', args: [oneLine(tail, 300)] } }
   if (onDisk !== null) {
     return { ok: false, reason: { code: 'uninstallIncomplete', args: [pkgName, String(onDisk)] } }
@@ -2387,6 +2400,39 @@ function managerProbe(ctxRef) {
     } catch {}
   }
   return { available: true, methods }
+}
+
+/**
+ * 体检 / 冲突 / 备份列表的短时缓存。
+ *
+ * 这三项都要遍历 node_modules、读每个包的 manifest、扫补丁与源码，
+ * 而 /state 在页面打开时每 15 秒被拉一次。不缓存的话，光是「看着这一页」
+ * 就每 15 秒把几十个包重读一遍——纯浪费。
+ *
+ * 缓存 30 秒：比轮询间隔长，足够把同一屏的重复扫描省掉；
+ * 又短到装完一个包之后，下一次轮询就能看到新结果。写入路径（安装、
+ * 恢复、卸载）会主动清掉它，所以不必等过期。
+ */
+const SCAN_TTL_MS = 30 * 1000
+let scanCache = { at: 0, profileDir: '', value: null }
+
+function invalidateScanCache() {
+  scanCache = { at: 0, profileDir: '', value: null }
+}
+
+function scanOf(profileDir, settings, now = Date.now()) {
+  const fresh = scanCache.value !== null
+    && scanCache.profileDir === profileDir
+    && now - scanCache.at < SCAN_TTL_MS
+  if (fresh) return scanCache.value
+  const backups = listBackups()
+  const value = {
+    backups: backups.map((row) => ({ name: row.name, version: row.version, dir: row.dir })),
+    health: healthOf(profileDir, settings, backups),
+    conflicts: conflictsOf(profileDir, settings),
+  }
+  scanCache = { at: now, profileDir, value }
+  return value
 }
 
 function transactionContext(service) {
@@ -3483,14 +3529,20 @@ function settingsSnapshot(config, ctxRef, lang) {
     // 动手前留的现场：设置页把它显示出来，出问题时有地方可查。
     snapshotPath: snapshotRoot(),
     // 按包备份：界面要能列出「这个包还留过哪几份」，恢复按钮就从这里出。
-    backups: listBackups().map((row) => ({ name: row.name, version: row.version, dir: row.dir })),
+    // 三项昂贵扫描走同一份 30 秒缓存，避免每次轮询都重读几十个包。
+    ...(() => {
+      const scan = scanOf(profileDirOf(ctxRef?.ctx ?? null), settings)
+      return { backups: scan.backups }
+    })(),
     // 体检与冲突：确定性的事实直接展示，启发式的项明确标成「提示」。
-    health: healthOf(profileDirOf(ctxRef?.ctx ?? null), settings),
-    conflicts: (() => {
-      const all = conflictsOf(profileDirOf(ctxRef?.ctx ?? null), settings)
-      const split = applyConflictIgnore(all, settings)
-      // ignored 一起给出去：界面上要能显示「已忽略 N 条」并允许逐条恢复。
-      return [...split.kept, ...split.dropped.map((item) => ({ ...item, ignored: true }))]
+    ...(() => {
+      const scan = scanOf(profileDirOf(ctxRef?.ctx ?? null), settings)
+      const split = applyConflictIgnore(scan.conflicts, settings)
+      return {
+        health: scan.health,
+        // ignored 一起给出去：界面上要能显示「已忽略 N 条」并允许逐条恢复。
+        conflicts: [...split.kept, ...split.dropped.map((item) => ({ ...item, ignored: true }))],
+      }
     })(),
     // 宿主的插件管理服务：只探测、不调用。这里把本机实际拿到的方法列出来，
     // 用来判断后续能不能用它替代市场自己的安装方案。
