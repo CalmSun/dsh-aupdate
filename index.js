@@ -622,7 +622,7 @@ const OVERRIDEABLE = [
   // 效率闸门：一轮最多装几个、会话多静才算闲。
   'maxPerCycle', 'sessionIdleMinutes',
   // 更新记录 / 运行日志 / 快照的保留期限（天）。0 = 永不清理。
-  'historyRetentionDays', 'logRetentionDays',
+  'historyRetentionDays', 'logRetentionDays', 'backupRetentionDays',
   // 被用户忽略的冲突提示：按「类型 + 涉及包名」存，忽略的是这条结论，
   // 而不是那个包——同一个包在别的检查里出问题仍然要报。
   'conflictIgnore',
@@ -868,6 +868,9 @@ function settingsOf(config) {
     // 更新记录 / 运行日志的保留天数。0 = 永不清理，默认 3 天。
     historyRetentionDays: retentionOf(config, 'historyRetentionDays', 3),
     logRetentionDays: retentionOf(config, 'logRetentionDays', 3),
+    // 按包备份的保留天数。默认 7 天：备份是「装坏了能立刻搬回去」的保险，
+    // 比日志更值得留久一点，但也不该无限堆。
+    backupRetentionDays: retentionOf(config, 'backupRetentionDays', 7),
     // 用户手动忽略掉的冲突结论。存成稳定的字符串键，界面上有「恢复」入口。
     conflictIgnore: stringList(config?.conflictIgnore),
     // 说明：这两个键不进 Config schema（见 OVERRIDEABLE 上的注释），
@@ -2626,14 +2629,56 @@ function pruneLog(days, now) {
 }
 
 /** 一次清理：记录、日志、快照目录。按各自设置独立开关，0 表示不动。 */
+/**
+ * 按保留天数清理按包备份。
+ *
+ * 和「每个包只留最近 3 份」是两道独立的闸：那道管份数，这道管时间。
+ * 一份备份可能很大（一个插件目录动辄几十 MB），时间到了就该走，
+ * 不必等到被新的备份挤掉。
+ *
+ * 用目录的 mtime 判断年龄：备份是「复制出来的目录」，复制完成时 mtime 就是那一刻，
+ * 之后不会被别的东西改写，作为「这份备份是什么时候做的」足够可靠。
+ */
+function pruneBackupsByAge(days, now) {
+  if (!(days > 0)) return 0
+  const cutoff = now.getTime() - days * 86400_000
+  let removed = 0
+  try {
+    const root = backupRoot()
+    for (const pkgDir of readdirSync(root, { withFileTypes: true }).filter((entry) => entry.isDirectory())) {
+      const pkgPath = join(root, pkgDir.name)
+      for (const verDir of readdirSync(pkgPath, { withFileTypes: true }).filter((entry) => entry.isDirectory())) {
+        const dir = join(pkgPath, verDir.name)
+        let stamp = null
+        try {
+          stamp = statSync(dir).mtimeMs
+        } catch {
+          continue
+        }
+        if (stamp >= cutoff) continue
+        rmSync(dir, { recursive: true, force: true })
+        removed += 1
+      }
+      // 包目录空了就一起删掉，别在 ~/.dsh 下留一堆空壳目录。
+      try {
+        if (readdirSync(pkgPath).length === 0) rmSync(pkgPath, { recursive: true, force: true })
+      } catch {}
+    }
+  } catch {}
+  return removed
+}
+
 function pruneAll(settings, now) {
   const historyDays = settings.historyRetentionDays
   const logDays = settings.logRetentionDays
-  if (!(historyDays > 0) && !(logDays > 0)) return
+  const backupDays = settings.backupRetentionDays
+  if (!(historyDays > 0) && !(logDays > 0) && !(backupDays > 0)) return
   const removedHistory = pruneHistory(historyDays, now)
   const removedLog = pruneLog(logDays, now)
+  const removedBackups = pruneBackupsByAge(backupDays, now)
   if (removedHistory > 0) writeLog('cleaned', ['更新记录', removedHistory, historyDays])
   if (removedLog > 0) writeLog('cleaned', ['运行日志', removedLog, logDays])
+  if (removedBackups > 0) writeLog('cleaned', ['按包备份', removedBackups, backupDays])
 }
 
 function profileLockPath(profileDir) {
@@ -3454,6 +3499,7 @@ function settingsSnapshot(config, ctxRef, lang) {
     retention: {
       historyDays: settings.historyRetentionDays,
       logDays: settings.logRetentionDays,
+      backupDays: settings.backupRetentionDays,
     },
     // 为什么这一轮没动手：设置页把这两个直接显示出来，用户不用翻日志猜。
     // 尤其 sessionIdleMinutes —— 它太短会挡住大半夜的更新，太长又不该挡，
@@ -3669,13 +3715,16 @@ function registerRoutes(scope, ctxRef) {
           const now = new Date()
           const removedHistory = pruneHistory(live.historyRetentionDays, now)
           const removedLog = pruneLog(live.logRetentionDays, now)
+          const removedBackups = pruneBackupsByAge(live.backupRetentionDays, now)
           if (removedHistory > 0) writeLog('cleaned', ['更新记录', removedHistory, live.historyRetentionDays])
           if (removedLog > 0) writeLog('cleaned', ['运行日志', removedLog, live.logRetentionDays])
+          if (removedBackups > 0) writeLog('cleaned', ['按包备份', removedBackups, live.backupRetentionDays])
           const lang = logLangOf(url.searchParams.get('lang'))
           sendJson(res, 200, {
             history: removedHistory,
             log: removedLog,
-            days: { history: live.historyRetentionDays, log: live.logRetentionDays },
+            backups: removedBackups,
+            days: { history: live.historyRetentionDays, log: live.logRetentionDays, backup: live.backupRetentionDays },
             message: removedHistory === 0 && removedLog === 0
               ? LOG_TEMPLATES[lang].cleanSkipped('更新记录 / 运行日志')
               : LOG_TEMPLATES[lang].cleaned(removedHistory + removedLog > 0 ? '记录与日志' : '', removedHistory + removedLog, Math.max(live.historyRetentionDays, live.logRetentionDays)),
@@ -3730,7 +3779,7 @@ function registerRoutes(scope, ctxRef) {
   }
 }
 
-export { compareVersions, upgradeVerdict, pickRollbackTarget, readHistory, historyPath, distTagFor, cliRunner, dependencyList, installedVersion, registryTags, hotApply, runCycle, settingsOf, readOverrides, writeOverrides, takeProfileLock, releaseProfileLock, sessionAgeMinutes, activityReasons, settingsSnapshot, snapshotProfile, snapshotRoot, pruneSnapshots, nextDelayMinutes, readLogTail, logPath, pruneAll, pruneHistory, pruneLog, conflictsOf, conflictKey, applyConflictIgnore, healthOf, backupPackage, listBackups, pidAlive, looksLikeManager, toolNamesOf }
+export { compareVersions, upgradeVerdict, pickRollbackTarget, readHistory, historyPath, distTagFor, cliRunner, dependencyList, installedVersion, registryTags, hotApply, runCycle, settingsOf, readOverrides, writeOverrides, takeProfileLock, releaseProfileLock, sessionAgeMinutes, activityReasons, settingsSnapshot, snapshotProfile, snapshotRoot, pruneSnapshots, nextDelayMinutes, readLogTail, logPath, pruneAll, pruneHistory, pruneLog, conflictsOf, conflictKey, applyConflictIgnore, healthOf, backupPackage, listBackups, pidAlive, looksLikeManager, toolNamesOf, pruneBackupsByAge }
 
 export function apply(ctx, config) {
   const ctxRef = { ctx, config }

@@ -279,8 +279,9 @@ window.__ModuleLoader__.load({
         toastMore: '还有 {n} 个',
         toastDismiss: '知道了',
         keepTitle: '保留期限',
-        keepHint: '到期自动清掉旧的更新记录与运行日志；0 表示一直保留。回滚记录会和对应更新一起保留',
+        keepHint: '到期自动清掉旧的更新记录、运行日志与按包备份；0 表示一直保留。回滚记录会和对应更新一起保留',
         keepHistory: '更新记录保留',
+        keepBackup: '按包备份保留',
         keepLog: '运行日志保留',
         keepDay: '天',
         keepForever: '永久保留',
@@ -531,6 +532,7 @@ window.__ModuleLoader__.load({
         keepTitle: 'Retention',
         keepHint: 'Older update records and log lines are removed automatically; 0 means keep forever. A rollback is kept together with the update it reverses',
         keepHistory: 'History retention',
+        keepBackup: 'Backup retention',
         keepLog: 'Log retention',
         keepDay: 'days',
         keepForever: 'Keep forever',
@@ -1510,6 +1512,19 @@ window.__ModuleLoader__.load({
               { value: '0', label: T.keepForever },
             ],
           }),
+          h(SelectRow, {
+            label: T.keepBackup,
+            value: String(draft.backupRetentionDays ?? 7),
+            onChange: (v) => patch('backupRetentionDays', Number(v)),
+            options: [
+              { value: '1', label: '1 ' + T.keepDay },
+              { value: '3', label: '3 ' + T.keepDay },
+              { value: '7', label: '7 ' + T.keepDay },
+              { value: '30', label: '30 ' + T.keepDay },
+              { value: '90', label: '90 ' + T.keepDay },
+              { value: '0', label: T.keepForever },
+            ],
+          }),
           h('div', { className: S.actions },
             h('button', { type: 'button', className: S.btn, disabled: cleaning, onClick: () => void doCleanup() }, cleaning ? T.cleaning : T.cleanNow),
             cleanHint ? h('span', { className: S.status }, cleanHint) : null,
@@ -2118,7 +2133,9 @@ window.__ModuleLoader__.load({
       const ignoreConflict = typeof props.onIgnoreConflict === 'function' ? props.onIgnoreConflict : () => {}
       // busy 由 VersionsTab 通过 props 传入：它是那一层的局部状态，
       // 在这里直接引用会 ReferenceError，把整页炸成空白（0.9.3 的教训）。
-      const busy = props.busy === true ? '*' : ''
+      // 用布尔值而不是空串占位：0.9.4 写成 busy === '' 判断，而空闲时它恰好是 ''，
+      // 结果空闲状态下按钮全被禁用、点不动。这里直接用 boolean，语义不会再搞反。
+      const busy = props.busy === true
       const rows = Array.isArray(props.state?.health) ? props.state.health : []
       const conflicts = Array.isArray(props.state?.conflicts) ? props.state.conflicts : []
       const manager = props.state?.manager
@@ -2172,13 +2189,13 @@ window.__ModuleLoader__.load({
                   ? h('button', {
                       type: 'button',
                       className: S.btn,
-                      disabled: busy === '',
+                      disabled: busy,
                       onClick: () => void ignoreConflict(item.key, true),
                     }, T.conflictRestore)
                   : h('button', {
                       type: 'button',
                       className: S.btn,
-                      disabled: busy === '' || typeof item.key !== 'string',
+                      disabled: busy || typeof item.key !== 'string',
                       onClick: () => void ignoreConflict(item.key, false),
                     }, T.conflictIgnore),
               )),
@@ -2396,11 +2413,11 @@ window.__ModuleLoader__.load({
         setBusy('cycle')
         setHint('')
         const { ok, payload } = await post('run', { mode, names: names ?? [], fresh: fresh === true, force: force === true })
+        // 检查/升级的结果不写进工具条：跑完之后「上一次」卡片会显示查了多少个、
+        // 装成几个、为什么没装，那才是该看的地方。这里只在请求本身失败、
+        // 或者后端明确说「已经有一轮在跑」时才说一句。
         if (!ok) setHint(T.versionsFail)
         else if (payload?.started === false) setHint(payload?.reason || T.running)
-        // 后端不等整轮跑完就回话（一轮可能好几分钟）：这里只确认请求被受理，
-        // 实际结果看「上一次」卡片，它按进度轮询。不再额外提示「已开始」。
-        else setHint(T.runDone)
         setBusy('')
         await reload()
       }, [busy, post, reload])
@@ -2471,6 +2488,9 @@ window.__ModuleLoader__.load({
               h('button', { type: 'button', className: S.btn, onClick: () => setShowSettings((v) => !v) }, showSettings ? T.versionsHideSettings : T.versionsSettings),
             ),
           ),
+          // 这一行只留给「切版本 / 卸载 / 忽略」这类即时反馈。
+          // 检查结果不再写进来：它已经完整显示在下面的「上一次」卡片里，
+          // 在工具条再重复一句是噪音。
           hint ? h('span', { className: S.status }, hint) : null,
           loadError ? h('p', { className: S.err }, loadError) : null,
         ),
