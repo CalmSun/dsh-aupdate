@@ -3672,8 +3672,11 @@ function settingsSnapshot(config, ctxRef, lang) {
       const split = applyConflictIgnore(scan.conflicts, settings)
       return {
         health: scan.health,
-        // ignored 一起给出去：界面上要能显示「已忽略 N 条」并允许逐条恢复。
-        conflicts: [...split.kept, ...split.dropped.map((item) => ({ ...item, ignored: true }))],
+        // 只返回未被忽略的：忽略的意思是「别再出现在我眼前」。
+        // dropped 单独给出去，界面上只在有忽略项时显示一句「已忽略 N 条 · 全部恢复」，
+        // 这样既能确认忽略生效了，又留了一个反悔的入口。
+        conflicts: split.kept,
+        conflictsIgnored: split.dropped,
       }
     })(),
     // 宿主的插件管理服务：只探测、不调用。这里把本机实际拿到的方法列出来，
@@ -3837,15 +3840,19 @@ function registerRoutes(scope, ctxRef) {
           // 忽略一条冲突结论。忽略的是这条结论，不是那个包：
           // 同一个包在别的检查里出问题仍然会报出来。
           const body = await readBody(req)
-          const key = typeof body?.key === 'string' ? body.key : ''
+          // key 可以是单个字符串，也可以是数组（「全部恢复」一次传多条）。
+          const keys = (Array.isArray(body?.keys) ? body.keys : [body?.key])
+            .filter((item) => typeof item === 'string' && item !== '')
           const undo = body?.undo === true
-          if (key === '') {
+          if (keys.length === 0) {
             sendJson(res, 400, { error: 'missing key' })
             return
           }
+          const key = keys.join(',')
           const live = settingsOf(ctxRef.config)
-          const current = live.conflictIgnore.filter((item) => item !== key)
-          const next = undo ? current : [...current, key]
+          const drop = new Set(keys)
+          const current = live.conflictIgnore.filter((item) => !drop.has(item))
+          const next = undo ? current : [...current, ...keys.filter((item) => !live.conflictIgnore.includes(item))]
           const result = writeOverrides({ conflictIgnore: next })
           if (!result.ok) {
             sendJson(res, 500, { error: result.error })

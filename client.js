@@ -201,6 +201,7 @@ window.__ModuleLoader__.load({
         conflictsNone: '没有发现重叠',
         conflictIgnore: '忽略这条',
         conflictRestore: '恢复这条',
+        conflictRestoreAll: '全部恢复',
         conflictIgnoredCount: '已忽略 {n} 条',
         conflictMultipleManagers: '装了多个更新/市场类插件',
         conflictDuplicatePatch: '多个包声明了同一个 bundle 补丁',
@@ -459,6 +460,7 @@ window.__ModuleLoader__.load({
         conflictsNone: 'Nothing overlapping found',
         conflictIgnore: 'Ignore this',
         conflictRestore: 'Restore this',
+        conflictRestoreAll: 'Restore all',
         conflictIgnoredCount: '{n} ignored',
         conflictMultipleManagers: 'More than one update or market plugin is installed',
         conflictDuplicatePatch: 'Several packages declare the same bundle patch',
@@ -2163,6 +2165,8 @@ window.__ModuleLoader__.load({
       const busy = props.busy === true
       const rows = Array.isArray(props.state?.health) ? props.state.health : []
       const conflicts = Array.isArray(props.state?.conflicts) ? props.state.conflicts : []
+      // 已忽略的单独统计：它们不再出现在列表里，只在底部留一句提示与「全部恢复」。
+      const ignoredConflicts = Array.isArray(props.state?.conflictsIgnored) ? props.state.conflictsIgnored : []
       const manager = props.state?.manager
       const bad = rows.filter((row) => row.health !== 'ok').length
       const label = (health) => health === 'missing' ? T.healthMissing
@@ -2203,28 +2207,31 @@ window.__ModuleLoader__.load({
               conflicts.map((item, i) => h('div', {
                 key: (item.key ?? item.kind) + ':' + i,
                 className: S.row,
-                style: item.ignored === true ? { opacity: '.55' } : null,
               },
                 h('span', { className: S.hint, style: { flex: '1 1 auto', minWidth: 0 } }, conflictText(item)),
                 h('span', { className: 'dsh-au-badge ' + (item.confidence === 'certain' ? 'err' : 'warn') },
                   item.confidence === 'certain' ? T.healthMissing : T.conflictsTitle),
-                // 忽略的是「这条结论」：被忽略的条目留在列表里但变淡，
-                // 并给出「恢复」入口，免得忽略之后就再也找不回来。
-                item.ignored === true
-                  ? h('button', {
-                      type: 'button',
-                      className: S.btn,
-                      disabled: busy,
-                      onClick: () => void ignoreConflict(item.key, true),
-                    }, T.conflictRestore)
-                  : h('button', {
-                      type: 'button',
-                      className: S.btn,
-                      disabled: busy || typeof item.key !== 'string',
-                      onClick: () => void ignoreConflict(item.key, false),
-                    }, T.conflictIgnore),
+                // 忽略之后这条就不再出现，所以这里只需要「忽略」一个动作。
+                h('button', {
+                  type: 'button',
+                  className: S.btn,
+                  disabled: busy || typeof item.key !== 'string',
+                  onClick: () => void ignoreConflict(item.key, false),
+                }, T.conflictIgnore),
               )),
             ),
+        ignoredConflicts.length > 0
+          ? h('div', { className: S.row },
+              h('span', { className: S.hint, style: { flex: '1 1 auto' } },
+                T.conflictIgnoredCount.replace('{n}', String(ignoredConflicts.length))),
+              h('button', {
+                type: 'button',
+                className: S.btn,
+                disabled: busy,
+                onClick: () => void ignoreConflict(ignoredConflicts.map((item) => item.key), true),
+              }, T.conflictRestoreAll),
+            )
+          : null,
         manager
           ? h('p', { className: S.hint }, T.managerTitle + ' · ' + (manager.available
               ? T.managerAvailable.replace('{n}', String((manager.methods ?? []).length))
@@ -2251,7 +2258,7 @@ window.__ModuleLoader__.load({
         if (!open) return undefined
         let live = true
         setState({ status: 'loading' })
-        fetch(endpoint('notes') + '?name=' + encodeURIComponent(props.name) + '&version=' + encodeURIComponent(props.version) + langQuery(), {
+        fetch(endpoint('notes') + '?name=' + encodeURIComponent(props.name) + '&version=' + encodeURIComponent(props.version) + '&lang=' + (LANG === 'en' ? 'en' : 'zh'), {
           headers: { accept: 'application/json' },
           cache: 'no-store',
         })
@@ -2489,10 +2496,12 @@ window.__ModuleLoader__.load({
       // 忽略一条冲突结论。服务端按 key 存，忽略的是这条结论而不是那个包：
       // 同一个包在别的检查里出问题仍然会报出来。
       const ignoreConflict = useCallback(async (key, undo) => {
-        if (busy !== '' || typeof key !== 'string' || key === '') return
+        // key 可以是单条，也可以是数组（「全部恢复」）。
+        const keys = Array.isArray(key) ? key.filter((item) => typeof item === 'string' && item !== '') : (typeof key === 'string' && key !== '' ? [key] : [])
+        if (busy !== '' || keys.length === 0) return
         setBusy('conflict')
         setHint('')
-        const { ok, payload } = await post('conflicts/ignore', { key, undo: undo === true })
+        const { ok, payload } = await post('conflicts/ignore', { keys, undo: undo === true })
         setHint(ok ? T.conflictIgnoredCount.replace('{n}', '1') : T.versionsFail)
         setBusy('')
         if (ok && payload?.settings) setState(payload.settings)
