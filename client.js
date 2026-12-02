@@ -2264,23 +2264,31 @@ window.__ModuleLoader__.load({
     /**
      * 把一段 markdown 行内语法切成「普通 / 加粗 / 代码」三类的片段。
      *
-     * 只认这三种：说明里真正影响阅读的就是它们，其余语法（斜体、删除线、
-     * 表格）出现频率极低，硬解析反而容易在残缺标记上出错。
+     * 顺序很关键：**先按反引号切出行内代码**，反引号里的内容原样保留。
+     * 早先的写法是一条正则同时匹配加粗和代码，结果 `<pre>` 这种被 HTML
+     * 标签清理先吃掉、留下一个孤零零的反引号，后半段配对全错位。
+     * 现在代码段不参与加粗解析，也不做标签清理——写什么就显示什么。
      */
     function notesInline(text) {
       const out = []
-      const source = String(text ?? '')
-      const re = /(\*\*|__)(.+?)\1|(\x60)([^\x60]+)\3/gu
-      let last = 0
-      let match = re.exec(source)
-      while (match !== null) {
-        if (match.index > last) out.push({ k: 't', v: source.slice(last, match.index) })
-        if (match[2] !== undefined) out.push({ k: 'b', v: match[2] })
-        else out.push({ k: 'c', v: match[4] })
-        last = re.lastIndex
-        match = re.exec(source)
+      const parts = String(text ?? '').split('`')
+      for (let at = 0; at < parts.length; at += 1) {
+        const chunk = parts[at]
+        if (chunk === '') continue
+        if (at % 2 === 1) { out.push({ k: 'c', v: chunk }); continue }
+        // 普通段：先删掉内联 HTML 标签，再按加粗切。
+        const plain = chunk.replace(/<[^>\n]{1,120}>/gu, '')
+        const re = /(\*\*|__)(.+?)\1/gu
+        let last = 0
+        let match = re.exec(plain)
+        while (match !== null) {
+          if (match.index > last) out.push({ k: 't', v: plain.slice(last, match.index) })
+          out.push({ k: 'b', v: match[2] })
+          last = re.lastIndex
+          match = re.exec(plain)
+        }
+        if (last < plain.length) out.push({ k: 't', v: plain.slice(last) })
       }
-      if (last < source.length) out.push({ k: 't', v: source.slice(last) })
       return out.filter((piece) => piece.v !== '')
     }
 
@@ -2296,7 +2304,6 @@ window.__ModuleLoader__.load({
         .replace(/<!--[\s\S]*?-->/gu, '')
         .replace(/!\[[^\]]*\]\([^)]*\)/gu, '')
         .replace(/\[([^\]]+)\]\([^)]*\)/gu, '$1')
-        .replace(/<[^>\n]{1,120}>/gu, '')
         .replace(/&nbsp;/gu, ' ')
         .replace(/&amp;/gu, '&')
         .replace(/&lt;/gu, '<')
