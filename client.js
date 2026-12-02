@@ -2116,6 +2116,9 @@ window.__ModuleLoader__.load({
     function HealthCard(props) {
       useLang()
       const ignoreConflict = typeof props.onIgnoreConflict === 'function' ? props.onIgnoreConflict : () => {}
+      // busy 由 VersionsTab 通过 props 传入：它是那一层的局部状态，
+      // 在这里直接引用会 ReferenceError，把整页炸成空白（0.9.3 的教训）。
+      const busy = props.busy === true ? '*' : ''
       const rows = Array.isArray(props.state?.health) ? props.state.health : []
       const conflicts = Array.isArray(props.state?.conflicts) ? props.state.conflicts : []
       const manager = props.state?.manager
@@ -2631,7 +2634,7 @@ window.__ModuleLoader__.load({
         h(HistoryCard, { state: state, busy: busy !== '', onReload: reload }),
         // 备份与体检紧跟更新记录：它们回答的是同一个问题——「刚才动了什么、现在健不健康」。
         h(BackupCard, { state: state, onReload: reload }),
-        h(HealthCard, { state: state, onIgnoreConflict: ignoreConflict }),
+        h(HealthCard, { state: state, onIgnoreConflict: ignoreConflict, busy: busy !== '' }),
         h(LogCard, null),
         h(AboutCard, { version: state?.version, dshVersion: state?.dshVersion }),
         // Star 条在最底下：它不参与操作，读完页面顺手露一下就够了。
