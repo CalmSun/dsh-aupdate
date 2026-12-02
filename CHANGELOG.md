@@ -9,7 +9,49 @@
 > `package.json`（是拿前一个提交的状态发布的）。因此它们**没有对应的 git tag 与 Release**，
 > 也不在下面的 `## [x.y.z]` 列表里。要装请用 npm 版本号，或直接装 latest。
 
+## [0.9.7] — 2026-12-02
+
+### 新增
+
+- **每个历史版本可展开查看更新说明**：版本管理页展开某个插件后，每一版下面多一个
+  「更新说明 · x.y.z」折叠块，点开就能看到这一版改了什么。链路照 dsh-open-market 的做法，
+  但按「省配额」重排了顺序：
+
+  1. **仓库的 `CHANGELOG.md`** —— 走 `raw.githubusercontent.com`，不占 GitHub API 配额；
+     一次拿全文再本地按标题切分
+  2. **GitHub Releases 的 `v<version>`** —— 只在 CHANGELOG 里切不出这一版时才查。
+     tag 命名各家不同，依次试 `v1.2.3` / `1.2.3` / `<包名>-v1.2.3` / `<短名>-v1.2.3` /
+     `<包名>@1.2.3` / `<短名>@1.2.3` 六种，且要求 `tag_name` 精确相等
+  3. 都没有 → 显示「这一版没有找到说明」，并给一个「查看原文」链接
+
+  仓库地址从**本地** `node_modules/<包>/package.json` 的 `repository` 字段读，
+  认 `git+https` / `https` / `github:owner/repo` / `{url}` 四种写法，
+  非 GitHub 的仓库直接不显示这个折叠块。
+
+  关键设计：
+  - **点开才请求**。一个插件列表里有几十个版本，全预取会立刻打满配额。
+  - **结果缓存 6 小时**；没取到只缓存 2 分钟，这样失败能较快重试。
+  - **任何失败都不抛给界面**：取不到就是「没有找到说明」，不让版本列表本身报错。
+  - 403/429 单独识别为「额度用完了」，且立即停止试剩下的 tag——不白耗配额。
+  - 响应体上限 512 KB、超时 12 秒，边读边计，超了立即中止。
+
+- 新增 `GET /api/dsh-aupdate/notes?name=&version=`。
+- 新增文案键 `notesTitle`、`notesLoading`、`notesFailed`、`notesEmpty`、
+  `notesRateLimited`、`notesRetry`、`notesSource`（中英各一份）。
+
+### 测试
+
+新增 `aupdate-notes-test.mjs`（16 个用例）：切分边界（嵌套小节保留、不越界到下一版）、
+五种标题写法、找不到时返回 null、不把 `1.0.0` 误配成 `1.0.00`、
+仓库地址四种写法解析、非 GitHub 与缺失字段返回 null。
+
+真实数据验证（本机已装插件）：5 个包的仓库地址全部解析正确；
+`dsh-aupdate@0.9.6` 从 Release 取到 706 字、`dsh-open-market@0.5.0` 取到 1375 字、
+`dsh-cost-meter@1.9.100` 取到 970 字；`dsh-aupdate@0.4.1` 因为没有 Release
+而正确降级到 CHANGELOG；同一版本第二次调用命中缓存（277ms 对 11277ms）。
+
 ## [0.9.6] — 2026-12-02
+
 
 0.9.5 发布后自查发现两个问题，都在这一版修掉。
 

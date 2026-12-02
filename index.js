@@ -2435,6 +2435,138 @@ function scanOf(profileDir, settings, now = Date.now()) {
   return value
 }
 
+/**
+ * ── 版本更新说明 ─────────────────────────────────────────────────────
+ *
+ * npm 不提供「某一版改了什么」：缩写 packument 连 repository 都没有，
+ * 完整 packument 的 readme 只有最新版那一份。所以说明得从仓库取。
+ *
+ * 链路照 dsh-open-market 的做法，但顺序按「省配额」重排：
+ *   1. 仓库里的 CHANGELOG.md —— 走 raw.githubusercontent.com，不占 API 配额，
+ *      一次拿全文再本地按标题切分，一个包只花一次请求
+ *   2. GitHub Releases 的 v<version> —— 只在 CHANGELOG 里切不出这一版时才查
+ *   3. 都没有 → 返回 null，界面显示「没有找到说明」并给原文链接
+ *
+ * 全部按需触发：用户点开某一版才查，且结果带缓存。
+ */
+
+/** 从已装包的本地 manifest 读仓库地址，认 git+https / https / github: 几种写法。 */
+function repositoryOf(profileDir, pkgName) {
+  const manifest = readJson(join(profileDir, 'node_modules', pkgName, 'package.json'))
+  const raw = manifest?.repository
+  const url = typeof raw === 'string' ? raw : typeof raw?.url === 'string' ? raw.url : ''
+  if (url === '') return null
+  const text = url.trim()
+  // github:owner/repo 这种简写
+  const short = /^github:([\w.-]+)\/([\w.-]+)$/iu.exec(text)
+  if (short !== null) return short[1] + '/' + short[2].replace(/\.git$/iu, '')
+  try {
+    const parsed = new URL(text.replace(/^git\+/u, ''))
+    if (parsed.hostname !== 'github.com') return null
+    const match = /^\/([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/u.exec(parsed.pathname)
+    return match === null ? null : match[1] + '/' + match[2]
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 从 CHANGELOG 全文里切出某一版的段落。
+ *
+ * 按标题层级切：找到版本号匹配的那个标题，一直取到「下一个层级不高于它的标题」为止。
+ * 这样 ## [1.2.3] 下面嵌套的 ### 小节会一起带上，而不会在第一个 ### 处被截断。
+ */
+function extractVersionNotes(markdown, version) {
+  const headings = [...String(markdown ?? '').matchAll(/^(#{1,6})\s+(.+)$/gmu)]
+  const wanted = String(version)
+  const at = headings.findIndex((heading) => {
+    const found = /(?:^|[\s\[@/]|-v)v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)(?=$|[\s\]])/u.exec(heading[2])
+    return found !== null && found[1] === wanted
+  })
+  if (at < 0) return null
+  const heading = headings[at]
+  const end = headings.slice(at + 1).find((next) => next[1].length <= heading[1].length)?.index ?? markdown.length
+  const body = String(markdown).slice(heading.index + heading[0].length, end).trim()
+  return body === '' ? null : body.slice(0, 20000)
+}
+
+/** 带大小上限的文本读取：超过上限立即中止，别让一个巨型 README 把内存吃掉。 */
+async function fetchText(url, limit = 512 * 1024, timeoutMs = 12000) {
+  const response = await fetch(url, {
+    headers: { accept: 'application/vnd.github+json', 'user-agent': 'dsh-aupdate' },
+    credentials: 'omit',
+    signal: AbortSignal.timeout(timeoutMs),
+  })
+  if (response.status === 404) return null
+  if (!response.ok) {
+    const error = new Error('http ' + response.status)
+    error.status = response.status
+    throw error
+  }
+  const text = await response.text()
+  if (text.length > limit) throw new Error('too large')
+  return text
+}
+
+/**
+ * 取某一版的更新说明。
+ *
+ * 返回 { body, source, url } 或 null。任何一步失败都不抛出：
+ * 说明只是「看一眼」的辅助信息，取不到就显示「没有找到」，不该让整个版本列表报错。
+ */
+async function releaseNotesOf(profileDir, pkgName, version) {
+  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/u.test(String(version))) return null
+  const repo = repositoryOf(profileDir, pkgName)
+  if (repo === null) return null
+  const cacheKey = repo + '@' + pkgName + '@' + version
+  const hit = notesCache.get(cacheKey)
+  if (hit !== undefined && Date.now() - hit.at < NOTES_TTL_MS) return hit.value
+  let value = null
+  let rateLimited = false
+  // 第一级：CHANGELOG.md，不占 API 配额。大小写两种命名都试一次。
+  for (const file of ['CHANGELOG.md', 'changelog.md']) {
+    try {
+      const text = await fetchText('https://raw.githubusercontent.com/' + repo + '/HEAD/' + file)
+      if (text === null) continue
+      const body = extractVersionNotes(text, version)
+      if (body !== null) {
+        value = { body, source: 'changelog', url: 'https://github.com/' + repo + '/blob/HEAD/' + file }
+        break
+      }
+    } catch {}
+  }
+  // 第二级：GitHub Release。tag 命名各家不同，按常见几种依次试。
+  if (value === null) {
+    const short = pkgName.split('/').pop()
+    const tags = [...new Set(['v' + version, version, pkgName + '-v' + version, short + '-v' + version, pkgName + '@' + version, short + '@' + version])]
+    for (const tag of tags) {
+      try {
+        const text = await fetchText('https://api.github.com/repos/' + repo + '/releases/tags/' + encodeURIComponent(tag))
+        if (text === null) continue
+        const release = JSON.parse(text)
+        if (typeof release?.body === 'string' && release.body.trim() !== '' && release.tag_name === tag) {
+          value = { body: release.body.slice(0, 20000), source: 'release', url: 'https://github.com/' + repo + '/releases/tag/' + encodeURIComponent(tag) }
+          break
+        }
+      } catch (error) {
+        // 403/429 是配额用尽：后面的 tag 不用再试了，直接退出这一级。
+        if (error?.status === 403 || error?.status === 429) { rateLimited = true; break }
+      }
+    }
+  }
+  const record = { value, rateLimited, at: Date.now() }
+  // 没拿到就缓存 2 分钟（短），拿到了缓存 6 小时：失败要能较快重试，成功不必反复请求。
+  notesCache.set(cacheKey, { at: Date.now() - (value === null ? NOTES_TTL_MS - 120_000 : 0), value, rateLimited })
+  if (notesCache.size > 200) {
+    const oldest = notesCache.keys().next()
+    if (!oldest.done) notesCache.delete(oldest.value)
+  }
+  return value === null ? { body: '', source: '', url: '', rateLimited } : value
+}
+
+const NOTES_TTL_MS = 6 * 60 * 60 * 1000
+const notesCache = new Map()
+
 function transactionContext(service) {
   try {
     if (typeof service?.executing?.exit === 'function') return service.executing
@@ -3598,6 +3730,24 @@ function registerRoutes(scope, ctxRef) {
           sendJson(res, 200, readLogTail(url.searchParams.get('lines'), url.searchParams.get('lang')))
           return
         }
+        if (suffix === '/notes') {
+          // 某一版的更新说明。按需触发：只有用户在版本列表里点开某一版才会请求。
+          // 取不到就返回空 body，界面显示「没有找到说明」，绝不让列表本身报错。
+          const target = url.searchParams.get('name') ?? ''
+          const version = url.searchParams.get('version') ?? ''
+          if (target === '' || version === '') {
+            sendJson(res, 400, { error: 'missing name or version' })
+            return
+          }
+          try {
+            const notes = await releaseNotesOf(profileDirOf(ctxRef.ctx), target, version)
+            sendJson(res, 200, notes ?? { body: '', source: '', url: '' })
+          } catch (error) {
+            writeLog('notesFailed', [target, version, oneLine(error?.message ?? error, 160)])
+            sendJson(res, 200, { body: '', source: '', url: '' })
+          }
+          return
+        }
         if (suffix === '/versions') {
           // 一次只看一个包的版本列表：整页一次拉一排包，镜像上会很慢。
           const target = url.searchParams.get('name') ?? ''
@@ -3831,7 +3981,7 @@ function registerRoutes(scope, ctxRef) {
   }
 }
 
-export { compareVersions, upgradeVerdict, pickRollbackTarget, readHistory, historyPath, distTagFor, cliRunner, dependencyList, installedVersion, registryTags, hotApply, runCycle, settingsOf, readOverrides, writeOverrides, takeProfileLock, releaseProfileLock, sessionAgeMinutes, activityReasons, settingsSnapshot, snapshotProfile, snapshotRoot, pruneSnapshots, nextDelayMinutes, readLogTail, logPath, pruneAll, pruneHistory, pruneLog, conflictsOf, conflictKey, applyConflictIgnore, healthOf, backupPackage, listBackups, pidAlive, looksLikeManager, toolNamesOf, pruneBackupsByAge }
+export { compareVersions, upgradeVerdict, pickRollbackTarget, readHistory, historyPath, distTagFor, cliRunner, dependencyList, installedVersion, registryTags, hotApply, runCycle, settingsOf, readOverrides, writeOverrides, takeProfileLock, releaseProfileLock, sessionAgeMinutes, activityReasons, settingsSnapshot, snapshotProfile, snapshotRoot, pruneSnapshots, nextDelayMinutes, readLogTail, logPath, pruneAll, pruneHistory, pruneLog, conflictsOf, conflictKey, applyConflictIgnore, healthOf, backupPackage, listBackups, pidAlive, looksLikeManager, toolNamesOf, pruneBackupsByAge, repositoryOf, extractVersionNotes, releaseNotesOf }
 
 export function apply(ctx, config) {
   const ctxRef = { ctx, config }

@@ -173,6 +173,13 @@ window.__ModuleLoader__.load({
         versionsTotal: '共 {n} 个版本',
         versionsTruncated: '共 {n} 个版本，这里列最近 {m} 个',
         versionsBadClear: '清除记录',
+        notesTitle: '更新说明',
+        notesLoading: '正在取说明…',
+        notesFailed: '取不到说明',
+        notesEmpty: '这一版没有找到说明',
+        notesRateLimited: 'GitHub 请求额度用完了，稍后再试',
+        notesRetry: '重试',
+        notesSource: '查看原文',
         backupTitle: '按包备份',
         backupHint: '每次更新前把旧版本目录整份拷一份，可以直接搬回去，不用重新下载',
         backupEmpty: '还没有备份',
@@ -424,6 +431,13 @@ window.__ModuleLoader__.load({
         versionsTotal: '{n} versions',
         versionsTruncated: '{n} versions in total; showing the newest {m}',
         versionsBadClear: 'Clear record',
+        notesTitle: 'Release notes',
+        notesLoading: 'Loading notes…',
+        notesFailed: 'Could not load notes',
+        notesEmpty: 'No notes found for this version',
+        notesRateLimited: 'GitHub rate limit reached; try later',
+        notesRetry: 'Retry',
+        notesSource: 'Open source',
         backupTitle: 'Per-package backups',
         backupHint: 'The old version directory is copied before every update, so it can be moved back without downloading again',
         backupEmpty: 'No backups yet',
@@ -889,6 +903,17 @@ window.__ModuleLoader__.load({
 .dsh-au-vnum{flex:0 0 auto;min-width:92px;font-variant-numeric:tabular-nums;font-size:12.5px;font-weight:600;color:var(--au-ink)}
 .dsh-au-vact{flex:0 0 auto;margin-left:auto;display:flex;align-items:center;gap:6px}
 .dsh-au-dim{color:var(--au-caption);font-size:11.5px}
+/* 更新说明折叠块：贴着版本行下方，缩进对齐版本号。 */
+.dsh-au-notes{margin:0 0 2px 8px;padding-left:8px;border-left:1px solid var(--au-line)}
+.dsh-au-notessum{cursor:pointer;font-size:11.5px;color:var(--au-caption);list-style:none;padding:1px 0;user-select:none}
+.dsh-au-notessum::-webkit-details-marker{display:none}
+.dsh-au-notessum::before{content:"▸ ";color:var(--au-caption)}
+.dsh-au-notes[open]>.dsh-au-notessum::before{content:"▾ "}
+.dsh-au-notessum:hover{color:var(--au-slate)}
+.dsh-au-notesbody{margin:4px 0 0;padding:8px 10px;border-radius:var(--au-radius-sm);
+  background:var(--au-surface);border:1px solid var(--au-line);
+  font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;line-height:1.6;
+  max-height:260px;overflow:auto;white-space:pre-wrap;word-break:break-word;color:var(--au-ink)}
 .dsh-au-bad{color:color-mix(in srgb,var(--au-err) 72%,var(--au-ink));font-size:11.5px;font-weight:600}
 .dsh-au-pivot{flex:0 0 auto;font-size:11px;font-weight:600;line-height:1.7;padding:0 8px;border-radius:999px;
   border:1px solid var(--au-line-2);color:var(--au-slate);background:var(--au-surface)}
@@ -2208,6 +2233,72 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /**
+     * 某一版的更新说明折叠块。
+     *
+     * 照 dsh-open-market 的做法：用 <details> 包一层，**只有用户点开才发请求**。
+     * 一个插件列表里有几十个版本，全预取会立刻打满 GitHub 配额。
+     * 取不到不算错误：显示「没有找到说明」并给一个原文链接。
+     */
+    function ReleaseNotes(props) {
+      useLang()
+      const [open, setOpen] = useState(false)
+      const [attempt, setAttempt] = useState(0)
+      const [state, setState] = useState({ status: 'idle' })
+
+      useEffect(() => {
+        // 没点开就什么都不做——这是整个功能不把配额打满的关键。
+        if (!open) return undefined
+        let live = true
+        setState({ status: 'loading' })
+        fetch(endpoint('notes') + '?name=' + encodeURIComponent(props.name) + '&version=' + encodeURIComponent(props.version) + langQuery(), {
+          headers: { accept: 'application/json' },
+          cache: 'no-store',
+        })
+          .then((response) => (response.ok ? response.json() : null))
+          .then((payload) => {
+            if (!live) return
+            if (payload === null) setState({ status: 'error' })
+            else setState({ status: 'ready', notes: payload })
+          })
+          .catch(() => { if (live) setState({ status: 'error' }) })
+        return () => { live = false }
+      }, [open, attempt, props.name, props.version])
+
+      // 说明正文按纯文本渲染：去掉 markdown 的标题符号、图片与链接语法，
+      // 只留能读的文字。整段包在 <pre> 里保持换行。
+      const plain = (body) => String(body ?? '')
+        .replace(/^#{1,6}\s+/gmu, '')
+        .replace(/!\[([^\]]*)\]\([^)]*\)/gu, '$1')
+        .replace(/\[([^\]]+)\]\([^)]*\)/gu, '$1')
+        .trim()
+
+      return h('details', {
+        className: 'dsh-au-notes',
+        onToggle: (event) => setOpen(event.currentTarget.open),
+      },
+        h('summary', { className: 'dsh-au-notessum' }, T.notesTitle + ' · ' + props.version),
+        open && state.status === 'loading' ? h('span', { className: S.hint }, T.notesLoading) : null,
+        open && state.status === 'error' ? h('div', { className: S.row },
+          h('span', { className: S.hint }, T.notesFailed),
+          h('button', { type: 'button', className: S.btn, onClick: () => setAttempt((n) => n + 1) }, T.notesRetry),
+        ) : null,
+        open && state.status === 'ready'
+          ? (state.notes?.body
+              ? h('div', null,
+                  h('pre', { className: 'dsh-au-notesbody' }, plain(state.notes.body)),
+                  state.notes.url
+                    ? h('a', { className: S.link, href: state.notes.url, target: '_blank', rel: 'noopener noreferrer' }, T.notesSource)
+                    : null,
+                )
+              : h('div', { className: S.row },
+                  h('span', { className: S.hint }, state.notes?.rateLimited ? T.notesRateLimited : T.notesEmpty),
+                  h('button', { type: 'button', className: S.btn, onClick: () => setAttempt((n) => n + 1) }, T.notesRetry),
+                ))
+          : null,
+      )
+    }
+
     function VersionsTab() {
       useLang()
       const [state, setState] = useState(null)
@@ -2611,7 +2702,8 @@ window.__ModuleLoader__.load({
                               // 或者之前换代码时失败过（记在 bad 列表里）。
                               const bad = (listed.bad ?? []).find((entry) => entry.version === row.version)
                               const blocked = row.ok === false || bad !== undefined
-                              return h('div', { key: row.version, className: S.vrow },
+                              return h('div', { key: row.version, style: { display: 'flex', flexDirection: 'column', gap: '2px' } },
+                                h('div', { className: S.vrow },
                                 h('span', { className: S.vnum }, row.version),
                                 isCurrent ? h('span', { className: S.pivot }, T.versionsCurrent) : null,
                                 row.version === listed.latest && !isCurrent ? h('span', { className: S.pivot }, T.versionsLatest) : null,
@@ -2643,6 +2735,9 @@ window.__ModuleLoader__.load({
                                         onClick: () => void doSwitch(item.name, row.version),
                                       }, busy === item.name + '@' + row.version ? T.running : T.versionsSwitch),
                                 ),
+                                ),
+                                // 每一版下面挂一个可展开的更新说明；点开才请求。
+                                h(ReleaseNotes, { name: item.name, version: row.version }),
                               )
                             }),
                           )
