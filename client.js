@@ -180,6 +180,8 @@ window.__ModuleLoader__.load({
         notesRateLimited: 'GitHub 请求额度用完了，稍后再试',
         notesRetry: '重试',
         notesSource: '查看原文',
+        notesMore: '展开其余 {n} 段',
+        notesLess: '收起',
         backupTitle: '按包备份',
         backupHint: '每次更新前把旧版本目录整份拷一份，可以直接搬回去，不用重新下载',
         backupEmpty: '还没有备份',
@@ -439,6 +441,8 @@ window.__ModuleLoader__.load({
         notesRateLimited: 'GitHub rate limit reached; try later',
         notesRetry: 'Retry',
         notesSource: 'Open source',
+        notesMore: 'Show {n} more',
+        notesLess: 'Collapse',
         backupTitle: 'Per-package backups',
         backupHint: 'The old version directory is copied before every update, so it can be moved back without downloading again',
         backupEmpty: 'No backups yet',
@@ -914,8 +918,20 @@ window.__ModuleLoader__.load({
 .dsh-au-notessum:hover{color:var(--au-slate)}
 .dsh-au-notesbody{margin:4px 0 0;padding:8px 10px;border-radius:var(--au-radius-sm);
   background:var(--au-surface);border:1px solid var(--au-line);
-  font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;line-height:1.6;
-  max-height:260px;overflow:auto;white-space:pre-wrap;word-break:break-word;color:var(--au-ink)}
+  font-size:12px;line-height:1.55;max-height:220px;overflow:auto;
+  color:var(--au-ink);word-break:break-word}
+.dsh-au-notesH{margin:6px 0 2px;font-size:11.5px;font-weight:700;color:var(--au-slate);
+  letter-spacing:.01em}
+.dsh-au-notesH:first-child{margin-top:0}
+.dsh-au-notesP{margin:2px 0;color:var(--au-ink)}
+.dsh-au-notesLi{position:relative;margin:1px 0;padding-left:12px;color:var(--au-ink)}
+.dsh-au-notesLi::before{content:"·";position:absolute;left:2px;color:var(--au-caption)}
+.dsh-au-notesB{font-weight:600;color:var(--au-slate)}
+.dsh-au-notesC{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;
+  padding:0 3px;border-radius:3px;background:var(--au-hover)}
+.dsh-au-notesmore{margin:6px 0 0;padding:0;border:0;background:none;cursor:pointer;
+  font:inherit;font-size:11.5px;color:var(--au-blue);text-decoration:underline;text-underline-offset:2px}
+.dsh-au-notesmore:hover{color:var(--au-slate)}
 .dsh-au-bad{color:color-mix(in srgb,var(--au-err) 72%,var(--au-ink));font-size:11.5px;font-weight:600}
 .dsh-au-pivot{flex:0 0 auto;font-size:11px;font-weight:600;line-height:1.7;padding:0 8px;border-radius:999px;
   border:1px solid var(--au-line-2);color:var(--au-slate);background:var(--au-surface)}
@@ -2240,6 +2256,103 @@ window.__ModuleLoader__.load({
       )
     }
 
+    // 更新说明的显示上限：折叠时最多铺 7 段，每段最多 220 字。
+    // 说明正文动辄几十行，全铺出来会把整个版本列表挤成一堵墙。
+    const NOTES_MAX_BLOCKS = 7
+    const NOTES_MAX_CHARS = 220
+
+    /**
+     * 把一段 markdown 行内语法切成「普通 / 加粗 / 代码」三类的片段。
+     *
+     * 只认这三种：说明里真正影响阅读的就是它们，其余语法（斜体、删除线、
+     * 表格）出现频率极低，硬解析反而容易在残缺标记上出错。
+     */
+    function notesInline(text) {
+      const out = []
+      const source = String(text ?? '')
+      const re = /(\*\*|__)(.+?)\1|(\x60)([^\x60]+)\3/gu
+      let last = 0
+      let match = re.exec(source)
+      while (match !== null) {
+        if (match.index > last) out.push({ k: 't', v: source.slice(last, match.index) })
+        if (match[2] !== undefined) out.push({ k: 'b', v: match[2] })
+        else out.push({ k: 'c', v: match[4] })
+        last = re.lastIndex
+        match = re.exec(source)
+      }
+      if (last < source.length) out.push({ k: 't', v: source.slice(last) })
+      return out.filter((piece) => piece.v !== '')
+    }
+
+    /**
+     * 把更新说明的 markdown 正文拆成段落块。
+     *
+     * 逐行扫，产出 { kind: 'h' | 'li' | 'p', text } 三种块。刻意丢掉的东西：
+     * HTML 注释、图片、代码块、分隔线、「Full Changelog」这类自动生成的尾巴、
+     * 只有 @用户名 的贡献者行、以及行首的 commit 短哈希——这些占地方但不提供信息。
+     */
+    function notesBlocks(body) {
+      const cleaned = String(body ?? '')
+        .replace(/<!--[\s\S]*?-->/gu, '')
+        .replace(/!\[[^\]]*\]\([^)]*\)/gu, '')
+        .replace(/\[([^\]]+)\]\([^)]*\)/gu, '$1')
+        .replace(/<[^>\n]{1,120}>/gu, '')
+        .replace(/&nbsp;/gu, ' ')
+        .replace(/&amp;/gu, '&')
+        .replace(/&lt;/gu, '<')
+        .replace(/&gt;/gu, '>')
+      const blocks = []
+      let fenced = false
+      // 空行是段落分隔：只用来断开「与上一段合并」，本身不产出块。
+      let broken = false
+      for (const line of cleaned.split(/\r?\n/u)) {
+        const text = line.trim()
+        if (/^\x60{3}/u.test(text)) { fenced = !fenced; continue }
+        if (fenced) continue
+        if (text === '') { broken = true; continue }
+        if (/^[-*_]{3,}$/u.test(text)) continue
+        if (/^(?:\*\*)?full changelog(?:\*\*)?[:\s]/iu.test(text)) continue
+        if (/^(?:@[\w.-]+,?\s*)+$/u.test(text)) continue
+        const heading = /^#{1,6}\s+(.+)$/u.exec(text)
+        if (heading !== null) { blocks.push({ kind: 'h', text: heading[1] }); continue }
+        const bullet = /^[-*+]\s+(.+)$/u.exec(text)
+        if (bullet !== null) { blocks.push({ kind: 'li', text: bullet[1] }); continue }
+        const ordered = /^\d+[.)]\s+(.+)$/u.exec(text)
+        if (ordered !== null) { blocks.push({ kind: 'li', text: ordered[1] }); continue }
+        const previous = blocks[blocks.length - 1]
+        if (!broken && previous !== undefined && previous.kind === 'p') previous.text += ' ' + text
+        else blocks.push({ kind: 'p', text })
+        broken = false
+      }
+      // 整行都是加粗的段落（**Added**）当小标题用：它在源文件里本来就是小标题，
+      // 只是作者没写 # 号。
+      for (const block of blocks) {
+        if (block.kind !== 'p') continue
+        const bold = /^\*\*(.+)\*\*$/u.exec(block.text)
+        if (bold !== null) { block.kind = 'h'; block.text = bold[1] }
+      }
+      return blocks
+    }
+
+    /** 一个块渲染成一个节点；超长文本在这里截断，避免单段吃掉整屏。 */
+    function notesNode(block, index) {
+      let text = block.text
+        .replace(/^(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\s+/u, '')
+        .replace(/\s+/gu, ' ')
+        .trim()
+      if (text.length > NOTES_MAX_CHARS) {
+        text = text.slice(0, NOTES_MAX_CHARS).trimEnd().replace(/(?:\*\*|__|\x60)$/u, '') + '…'
+      }
+      const parts = notesInline(text).map((piece, at) => {
+        if (piece.k === 'b') return h('strong', { key: at, className: 'dsh-au-notesB' }, piece.v)
+        if (piece.k === 'c') return h('code', { key: at, className: 'dsh-au-notesC' }, piece.v)
+        return piece.v
+      })
+      if (block.kind === 'h') return h('div', { key: index, className: 'dsh-au-notesH' }, parts)
+      if (block.kind === 'li') return h('div', { key: index, className: 'dsh-au-notesLi' }, parts)
+      return h('p', { key: index, className: 'dsh-au-notesP' }, parts)
+    }
+
     /**
      * 某一版的更新说明折叠块。
      *
@@ -2252,6 +2365,7 @@ window.__ModuleLoader__.load({
       const [open, setOpen] = useState(false)
       const [attempt, setAttempt] = useState(0)
       const [state, setState] = useState({ status: 'idle' })
+      const [expanded, setExpanded] = useState(false)
 
       useEffect(() => {
         // 没点开就什么都不做——这是整个功能不把配额打满的关键。
@@ -2272,13 +2386,12 @@ window.__ModuleLoader__.load({
         return () => { live = false }
       }, [open, attempt, props.name, props.version])
 
-      // 说明正文按纯文本渲染：去掉 markdown 的标题符号、图片与链接语法，
-      // 只留能读的文字。整段包在 <pre> 里保持换行。
-      const plain = (body) => String(body ?? '')
-        .replace(/^#{1,6}\s+/gmu, '')
-        .replace(/!\[([^\]]*)\]\([^)]*\)/gu, '$1')
-        .replace(/\[([^\]]+)\]\([^)]*\)/gu, '$1')
-        .trim()
+      // 正文只在拿到之后解析一次：state 一变就重算，别在每次渲染里重跑正则。
+      const blocks = useMemo(
+        () => notesBlocks(state.status === 'ready' ? state.notes?.body : ''),
+        [state],
+      )
+      const shown = expanded ? blocks : blocks.slice(0, NOTES_MAX_BLOCKS)
 
       return h('details', {
         className: 'dsh-au-notes',
@@ -2291,9 +2404,23 @@ window.__ModuleLoader__.load({
           h('button', { type: 'button', className: S.btn, onClick: () => setAttempt((n) => n + 1) }, T.notesRetry),
         ) : null,
         open && state.status === 'ready'
-          ? (state.notes?.body
+          ? (blocks.length > 0
               ? h('div', null,
-                  h('pre', { className: 'dsh-au-notesbody' }, plain(state.notes.body)),
+                  h('div', { className: 'dsh-au-notesbody' }, shown.map(notesNode)),
+                  blocks.length > shown.length
+                    ? h('button', {
+                        type: 'button',
+                        className: 'dsh-au-notesmore',
+                        onClick: () => setExpanded(true),
+                      }, T.notesMore.replace('{n}', String(blocks.length - shown.length)))
+                    : null,
+                  expanded && blocks.length > NOTES_MAX_BLOCKS
+                    ? h('button', {
+                        type: 'button',
+                        className: 'dsh-au-notesmore',
+                        onClick: () => setExpanded(false),
+                      }, T.notesLess)
+                    : null,
                   state.notes.url
                     ? h('a', { className: S.link, href: state.notes.url, target: '_blank', rel: 'noopener noreferrer' }, T.notesSource)
                     : null,
