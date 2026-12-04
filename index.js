@@ -1705,35 +1705,64 @@ function dependencyList(profileDir, exclude) {
 }
 
 /**
+ * 一趟扫出所有依赖的本地事实。
+ *
+ * packageChoices（设置页勾选清单）与 healthOf（体检表）此前各自遍历一遍 deps、
+ * 各自读一遍每个包的 manifest，而 /state 把两者放进同一个响应里——同一批文件
+ * 读两遍。这里合成一趟：每包只读一次 manifest、算一次兼容性，调用方按需取字段。
+ *
+ * 顺带修正一处旧判断：healthOf 原先靠 installedVersion 返回空串来识别「目录缺失」，
+ * 但那个函数读不到 manifest 时会退回 spec 里的版本号，永远不返回空串——于是目录
+ * 真的没了，体检表却显示「正常」。现在直接看 manifest 在不在盘上（present）。
+ */
+function dependencyFacts(profileDir) {
+  const manifest = readJson(join(profileDir, 'package.json'))
+  const deps = manifest?.dependencies
+  if (deps === null || typeof deps !== 'object') return []
+  const host = dshVersion()
+  const rows = []
+  for (const [name, spec] of Object.entries(deps)) {
+    if (typeof spec !== 'string') continue
+    if (/^(link|file|workspace|portal):/iu.test(spec)) continue
+    const manifestPath = join(profileDir, 'node_modules', name, 'package.json')
+    // 已装版本自己声明的 DSH 要求：读的是本地 node_modules 里的 manifest，
+    // 不发任何网络请求。宿主闸门只认它，所以「装不上」的判断要按它来。
+    // 这类包很可能根本没被加载，而升级按钮救不了它，只能换版本或升 DSH。
+    const local = readJson(manifestPath)
+    const installed = installedVersion(profileDir, name, spec)
+    const need = dshRequirementOf(local)
+    rows.push({
+      name,
+      version: typeof installed === 'string' ? installed : '',
+      need: need === null ? '' : need.range,
+      ok: need === null || host === null ? null : satisfiesRange(need.range, host),
+      present: existsSync(manifestPath),
+      bad: badVersionOf(name, installed ?? '') !== null,
+    })
+  }
+  return rows
+}
+
+/**
  * 设置页的勾选清单。
  *
  * dependencyList 会按 exclude 过滤，而那正是勾选框要展示的东西——被排除的包
  * 也必须出现在列表里，否则一旦勾上就再也取消不掉。所以这里不过滤，只给每一项
  * 标注「当前是否被排除」，让页面自己决定勾没勾。
+ *
+ * facts 由 scanOf 传入（同一趟扫描的结果）；单独调用时自己扫一遍。
  */
-function packageChoices(profileDir, settings) {
-  const manifest = readJson(join(profileDir, 'package.json'))
-  const deps = manifest?.dependencies
-  if (deps === null || typeof deps !== 'object') return []
+function packageChoices(profileDir, settings, facts = null) {
   const skip = new Set(settings.exclude)
   const rows = []
-  for (const [name, spec] of Object.entries(deps)) {
-    if (typeof spec !== 'string') continue
-    if (/^(link|file|workspace|portal):/iu.test(spec)) continue
-    if (!NPM_NAME_RE.test(name)) continue
-    const version = installedVersion(profileDir, name, spec)
-    // 已装版本自己声明的 DSH 要求：读的是本地 node_modules 里的 manifest，
-    // 不发任何网络请求。宿主闸门只认它，所以「装不上」的判断要按它来。
-    // 这类包很可能根本没被加载，而升级按钮救不了它，只能换版本或升 DSH。
-    const local = readJson(join(profileDir, 'node_modules', name, 'package.json'))
-    const need = dshRequirementOf(local)
-    const host = dshVersion()
+  for (const row of facts ?? dependencyFacts(profileDir)) {
+    if (!NPM_NAME_RE.test(row.name)) continue
     rows.push({
-      name,
-      version: typeof version === 'string' ? version : '',
-      excluded: skip.has(name),
-      need: need === null ? '' : need.range,
-      ok: need === null || host === null ? null : satisfiesRange(need.range, host),
+      name: row.name,
+      version: row.version,
+      excluded: skip.has(row.name),
+      need: row.need,
+      ok: row.ok,
     })
   }
   // 不能直接用 localeCompare：它的结果跟着系统区域变，同一个 profile 在不同机器上
@@ -2202,28 +2231,23 @@ function looksLikeManager(pkgName) {
   return segments.some(matches)
 }
 
-function healthOf(profileDir, settings, backups = null) {
+/**
+ * 体检表：每包一行。
+ *
+ * 四个状态里只有 loadFailed 来自历史记录，其余三个都是本地可判定的事实：
+ * manifest 不在盘上 → missing；engines.dsh 与本机不符 → incompatible；否则 ok。
+ * facts 由 scanOf 传入；单独调用时自己扫一遍。
+ */
+function healthOf(profileDir, facts = null) {
   const rows = []
   try {
-    const manifest = readJson(join(profileDir, 'package.json'))
-    const deps = manifest?.dependencies ?? {}
-    // 备份列表由调用方传进来：scanOf 已经扫过一次，这里再扫一遍是重复劳动。
-    const allBackups = Array.isArray(backups) ? backups : listBackups()
-    for (const [name, spec] of Object.entries(deps)) {
-      if (typeof spec !== 'string') continue
-      if (/^(link|file|workspace|portal):/iu.test(spec)) continue
-      const installed = installedVersion(profileDir, name, spec)
-      const local = readJson(join(profileDir, 'node_modules', name, 'package.json'))
-      const need = dshRequirementOf(local)
-      const host = dshVersion()
-      const bad = badVersionOf(name, installed ?? '') !== null
+    for (const row of facts ?? dependencyFacts(profileDir)) {
       rows.push({
-        name,
-        version: typeof installed === 'string' ? installed : '',
-        need: need === null ? '' : need.range,
-        ok: need === null || host === null ? null : satisfiesRange(need.range, host),
-        health: installed === '' ? 'missing' : bad ? 'loadFailed' : (need !== null && host !== null && !satisfiesRange(need.range, host)) ? 'incompatible' : 'ok',
-        backups: allBackups.filter((item) => item.name === name).length,
+        name: row.name,
+        version: row.version,
+        need: row.need,
+        ok: row.ok,
+        health: !row.present ? 'missing' : row.bad ? 'loadFailed' : row.ok === false ? 'incompatible' : 'ok',
       })
     }
   } catch {}
@@ -2425,11 +2449,13 @@ function scanOf(profileDir, settings, now = Date.now()) {
     && scanCache.profileDir === profileDir
     && now - scanCache.at < SCAN_TTL_MS
   if (fresh) return scanCache.value
-  const backups = listBackups()
+  // 一趟扫完：体检表与勾选清单共用同一份包事实，不再各读一遍每个包的 manifest。
+  const facts = dependencyFacts(profileDir)
   const value = {
-    backups: backups.map((row) => ({ name: row.name, version: row.version, dir: row.dir })),
-    health: healthOf(profileDir, settings, backups),
+    backups: listBackups().map((row) => ({ name: row.name, version: row.version, dir: row.dir })),
+    health: healthOf(profileDir, facts),
     conflicts: conflictsOf(profileDir, settings),
+    packages: packageChoices(profileDir, settings, facts),
   }
   scanCache = { at: now, profileDir, value }
   return value
@@ -2514,6 +2540,8 @@ async function fetchText(url, limit = 512 * 1024, timeoutMs = 12000) {
  * 返回 { body, source, url } 或 null。任何一步失败都不抛出：
  * 说明只是「看一眼」的辅助信息，取不到就显示「没有找到」，不该让整个版本列表报错。
  */
+const notesInFlight = new Map()
+
 async function releaseNotesOf(profileDir, pkgName, version) {
   if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/u.test(String(version))) return null
   const repo = repositoryOf(profileDir, pkgName)
@@ -2521,6 +2549,18 @@ async function releaseNotesOf(profileDir, pkgName, version) {
   const cacheKey = repo + '@' + pkgName + '@' + version
   const hit = notesCache.get(cacheKey)
   if (hit !== undefined && Date.now() - hit.at < NOTES_TTL_MS) return hit.value
+  // 并发去重：同一版的说明只发一次网络请求。客户端在 StrictMode 下会把 effect
+  // 跑两遍，两个请求一前一后进来；没有这一层就是两倍的 GitHub 配额。
+  const pending = notesInFlight.get(cacheKey)
+  if (pending !== undefined) return pending
+  const task = notesFetch(pkgName, version, repo, cacheKey).finally(() => {
+    notesInFlight.delete(cacheKey)
+  })
+  notesInFlight.set(cacheKey, task)
+  return task
+}
+
+async function notesFetch(pkgName, version, repo, cacheKey) {
   let value = null
   let rateLimited = false
   // 第一级：CHANGELOG.md，不占 API 配额。大小写两种命名都试一次。
@@ -3607,6 +3647,13 @@ function readBody(req) {
 
 function settingsSnapshot(config, ctxRef, lang) {
   const settings = settingsOf(config)
+  // 备份 / 体检 / 冲突 / 勾选清单四项出自同一趟扫描，共用一份 30 秒缓存。
+  // 读失败就整组给空数组：设置页照常能开，只是这四块暂时没内容。
+  let scan = { backups: [], health: [], conflicts: [], packages: [] }
+  try {
+    scan = scanOf(profileDirOf(ctxRef?.ctx ?? null), settings)
+  } catch {}
+  const split = applyConflictIgnore(scan.conflicts, settings)
   return {
     settings,
     overrides: readOverrides(),
@@ -3633,13 +3680,7 @@ function settingsSnapshot(config, ctxRef, lang) {
     },
     // 设置页把已装插件列成勾选框，用户勾就行，不用照着手抄包名。
     // 每项带上已装版本，勾的时候能看见自己勾的是哪个版本。
-    packages: (() => {
-      try {
-        return packageChoices(profileDirOf(ctxRef?.ctx ?? null), settings)
-      } catch {
-        return []
-      }
-    })(),
+    packages: scan.packages,
     path: settingsPath(),
     history: readHistory().slice(0, 40),
     historyPath: historyPath(),
@@ -3661,24 +3702,14 @@ function settingsSnapshot(config, ctxRef, lang) {
     // 动手前留的现场：设置页把它显示出来，出问题时有地方可查。
     snapshotPath: snapshotRoot(),
     // 按包备份：界面要能列出「这个包还留过哪几份」，恢复按钮就从这里出。
-    // 三项昂贵扫描走同一份 30 秒缓存，避免每次轮询都重读几十个包。
-    ...(() => {
-      const scan = scanOf(profileDirOf(ctxRef?.ctx ?? null), settings)
-      return { backups: scan.backups }
-    })(),
+    backups: scan.backups,
     // 体检与冲突：确定性的事实直接展示，启发式的项明确标成「提示」。
-    ...(() => {
-      const scan = scanOf(profileDirOf(ctxRef?.ctx ?? null), settings)
-      const split = applyConflictIgnore(scan.conflicts, settings)
-      return {
-        health: scan.health,
-        // 只返回未被忽略的：忽略的意思是「别再出现在我眼前」。
-        // dropped 单独给出去，界面上只在有忽略项时显示一句「已忽略 N 条 · 全部恢复」，
-        // 这样既能确认忽略生效了，又留了一个反悔的入口。
-        conflicts: split.kept,
-        conflictsIgnored: split.dropped,
-      }
-    })(),
+    health: scan.health,
+    // 只返回未被忽略的：忽略的意思是「别再出现在我眼前」。
+    // dropped 单独给出去，界面上只在有忽略项时显示一句「已忽略 N 条 · 全部恢复」，
+    // 这样既能确认忽略生效了，又留了一个反悔的入口。
+    conflicts: split.kept,
+    conflictsIgnored: split.dropped,
     // 宿主的插件管理服务：只探测、不调用。这里把本机实际拿到的方法列出来，
     // 用来判断后续能不能用它替代市场自己的安装方案。
     manager: managerProbe(ctxRef),

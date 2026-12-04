@@ -182,6 +182,8 @@ window.__ModuleLoader__.load({
         notesSource: '查看原文',
         notesMore: '展开其余 {n} 段',
         notesLess: '收起',
+        versionsRefresh: '刷新',
+        conflictUpdated: '已更新',
         backupTitle: '按包备份',
         backupHint: '每次更新前把旧版本目录整份拷一份，可以直接搬回去，不用重新下载',
         backupEmpty: '还没有备份',
@@ -443,6 +445,8 @@ window.__ModuleLoader__.load({
         notesSource: 'Open source',
         notesMore: 'Show {n} more',
         notesLess: 'Collapse',
+        versionsRefresh: 'Refresh',
+        conflictUpdated: 'Updated',
         backupTitle: 'Per-package backups',
         backupHint: 'The old version directory is copied before every update, so it can be moved back without downloading again',
         backupEmpty: 'No backups yet',
@@ -2377,6 +2381,9 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         // 没点开就什么都不做——这是整个功能不把配额打满的关键。
         if (!open) return undefined
+        // 并发去重放在服务端：StrictMode 会把 effect 跑两遍，同一版因此发两个
+        // HTTP 请求，但宿主只查一次 GitHub。客户端这层不能自己拦——第一个 effect
+        // 的 cleanup 会把 live 置 false，拦住第二个就没有任何人接住结果了。
         let live = true
         setState({ status: 'loading' })
         fetch(endpoint('notes') + '?name=' + encodeURIComponent(props.name) + '&version=' + encodeURIComponent(props.version) + '&lang=' + (LANG === 'en' ? 'en' : 'zh'), {
@@ -2400,9 +2407,15 @@ window.__ModuleLoader__.load({
       )
       const shown = expanded ? blocks : blocks.slice(0, NOTES_MAX_BLOCKS)
 
+      // open 由 state 驱动而不是靠 onToggle 回写：版本行重渲染时 <details> 会重建，
+      // 靠 DOM 自己的展开态会在那一帧丢失，多个版本行同时展开会互相打断。
       return h('details', {
         className: 'dsh-au-notes',
-        onToggle: (event) => setOpen(event.currentTarget.open),
+        open: open,
+        onToggle: (event) => {
+          const next = event.currentTarget.open === true
+          if (next !== open) setOpen(next)
+        },
       },
         h('summary', { className: 'dsh-au-notessum' }, T.notesTitle + ' · ' + props.version),
         open && state.status === 'loading' ? h('span', { className: S.hint }, T.notesLoading) : null,
@@ -2457,6 +2470,10 @@ window.__ModuleLoader__.load({
       const [sourceUrl, setSourceUrl] = useState('')
       const [testing, setTesting] = useState('')
       const [tested, setTested] = useState(null)
+      // 正在刷新的包名。刷新只是取一张版本表，不动磁盘、不抢锁，
+      // 所以单独一个状态，不占 busy——占着 busy 会把同层的切换、卸载、跑一轮
+      // 全都禁用，也会让轮询误以为「正在动手」而加速到 3 秒。
+      const [refetching, setRefetching] = useState('')
 
       const reload = useCallback(async () => {
         try {
@@ -2553,16 +2570,12 @@ window.__ModuleLoader__.load({
         }
       }, [state, packages, updatable, lagged])
 
-      const openVersions = useCallback(async (name) => {
-        if (openName === name) {
-          setOpenName('')
-          return
-        }
-        setOpenName(name)
+      // fresh=true 绕过服务端的 5 分钟缓存：用户点了「刷新」就是明确说
+      // 「我现在就要最新的」，再让他等缓存过期没有道理。
+      const loadVersions = useCallback(async (name, fresh) => {
         setLoadError('')
-        if (lists[name] !== undefined) return
         try {
-          const response = await fetch(endpoint('versions') + '?name=' + encodeURIComponent(name) + '&lang=' + (LANG === 'en' ? 'en' : 'zh'), {
+          const response = await fetch(endpoint('versions') + '?name=' + encodeURIComponent(name) + '&lang=' + (LANG === 'en' ? 'en' : 'zh') + (fresh === true ? '&fresh=1' : ''), {
             headers: { accept: 'application/json' },
             cache: 'no-store',
           })
@@ -2572,7 +2585,26 @@ window.__ModuleLoader__.load({
         } catch {
           setLoadError(T.versionsFailed)
         }
-      }, [openName, lists])
+      }, [])
+
+      const openVersions = useCallback(async (name) => {
+        if (openName === name) {
+          setOpenName('')
+          return
+        }
+        setOpenName(name)
+        setLoadError('')
+        // 已经取过的包直接用缓存，不重复请求。
+        if (lists[name] !== undefined) return
+        await loadVersions(name, false)
+      }, [openName, lists, loadVersions])
+
+      const refreshVersions = useCallback(async (name) => {
+        if (refetching !== '') return
+        setRefetching(name)
+        await loadVersions(name, true)
+        setRefetching('')
+      }, [refetching, loadVersions])
 
       const doSwitch = useCallback(async (name, version) => {
         if (busy !== '') return
@@ -2636,7 +2668,9 @@ window.__ModuleLoader__.load({
         setBusy('conflict')
         setHint('')
         const { ok, payload } = await post('conflicts/ignore', { keys, undo: undo === true })
-        setHint(ok ? T.conflictIgnoredCount.replace('{n}', '1') : T.versionsFail)
+        // 单条忽略成功后那条已从列表消失，「已忽略 1 条」会和列表对不上；
+        // 「全部恢复」同样是这一句最贴切：一次操作解决一批。
+        setHint(ok ? (undo === true ? T.conflictIgnoredCount.replace('{n}', String(keys.length)) : T.conflictUpdated) : T.versionsFail)
         setBusy('')
         if (ok && payload?.settings) setState(payload.settings)
         else await reload()
@@ -2831,14 +2865,23 @@ window.__ModuleLoader__.load({
                       ? listed === undefined
                         ? h('span', { className: S.hint }, T.versionsLoading)
                         : h('div', { className: S.vlist },
-                            h('span', { className: S.dim },
-                              // 截断要说出来：只列最近 80 个，不能让人以为更老的版本不存在。
-                              ((listed.total ?? 0) > (listed.versions ?? []).length
-                                ? T.versionsTruncated
-                                    .replace('{n}', String(listed.total ?? 0))
-                                    .replace('{m}', String((listed.versions ?? []).length))
-                                : T.versionsTotal.replace('{n}', String(listed.total ?? 0))) +
-                              (listed.latest !== '' ? ' · ' + T.versionsLatest + ' ' + listed.latest : '')),
+                            h('div', { className: S.vhead },
+                              h('span', { className: S.dim, style: { flex: '1 1 auto', minWidth: 0 } },
+                                // 截断要说出来：只列最近 80 个，不能让人以为更老的版本不存在。
+                                ((listed.total ?? 0) > (listed.versions ?? []).length
+                                  ? T.versionsTruncated
+                                      .replace('{n}', String(listed.total ?? 0))
+                                      .replace('{m}', String((listed.versions ?? []).length))
+                                  : T.versionsTotal.replace('{n}', String(listed.total ?? 0))) +
+                                (listed.latest !== '' ? ' · ' + T.versionsLatest + ' ' + listed.latest : '')),
+                              // 按包刷新：绕过服务端的 5 分钟缓存重新取这一个包的版本表。
+                              h('button', {
+                                type: 'button',
+                                className: S.btn,
+                                disabled: refetching !== '',
+                                onClick: () => void refreshVersions(item.name),
+                              }, refetching === item.name ? T.running : T.versionsRefresh),
+                            ),
                             (listed.versions ?? []).map((row) => {
                               const isCurrent = row.version === item.version
                               // 两件事都会禁用按钮：这台宿主装不了（兼容性），
