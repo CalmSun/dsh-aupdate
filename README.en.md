@@ -41,7 +41,7 @@ https://github.com/CalmSun/dsh-aupdate
 Or from the command line for a profile you control:
 
 ```sh
-dsh plugin --profile desktop add dsh-aupdate@0.9.12
+dsh plugin --profile desktop add dsh-aupdate@0.9.13
 ```
 
 Restart DSH once afterwards (the host half loads on the next generation); then change settings from the `dsh-aupdate` row in the plugins page. The plugin queues itself last so it cannot swap itself out mid-update.
@@ -50,7 +50,7 @@ Restart DSH once afterwards (the host half loads on the next generation); then c
 
 | Item | Current source of truth |
 | --- | --- |
-| Source version | `0.9.12` · see [package.json](package.json) |
+| Source version | `0.9.13` · see [package.json](package.json) |
 | Distribution | `npm` · [Releases](https://github.com/CalmSun/dsh-aupdate/releases) |
 | Declared DSH range | `engines.dsh: >=0.2.0-rc.1` |
 | Host Node.js | Not declared separately; follows the host |

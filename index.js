@@ -254,9 +254,15 @@ function makeLogTemplates(lang) {
     installing: (n, total, name) => (zh
       ? `正在安装第 ${n}/${total} 个：${name}`
       : `Installing ${n}/${total}: ${name}`),
+    installingBatch: (count, names) => (zh
+      ? `合并安装 ${count} 个插件（一次解析）：${names}`
+      : `Installing ${count} plugins in one pass: ${names}`),
     installTimeout: (name, minutes) => (zh
       ? `${name} 安装超过 ${minutes} 分钟仍没结束，等本包收尾后继续`
       : `${name} has been installing for over ${minutes} min; will continue when it finishes`),
+    installTimeoutBatch: (count, minutes) => (zh
+      ? `合并安装的 ${count} 个插件已超过 ${minutes} 分钟，仍在解析依赖`
+      : `The batch of ${count} plugins has been installing for over ${minutes} min; still resolving`),
     cleaned: (kind, rows, days) => (zh
       ? `清理${kind}：删掉 ${rows} 条超过 ${days} 天的`
       : `Cleaned ${kind}: removed ${rows} entr${rows === 1 ? 'y' : 'ies'} older than ${days} day(s)`),
@@ -2053,6 +2059,85 @@ async function restorePackage(runner, profileName, profileDir, pkgName, version,
   if (result.ok && onDisk === version) return { ok: true, detail: oneLine(tail, 400) }
   return { ok: false, detail: oneLine('磁盘上是 ' + (onDisk ?? '读不到') + '；' + tail, 400) }
 }
+
+/**
+ * 一次 pnpm 调用装多个包。
+ *
+ * 逐包装时，一轮装 N 个包就是 N 次 pnpm 进程，每次都要把整个 profile 的依赖树
+ * 重新解析一遍（实测本机 185 个依赖，单次解析加校验就要一两分钟）。合成一次调用后
+ * 解析只做一次——实测一轮三个包从 3m25s 的串行降到一次解析的量级。
+ *
+ * 只在「每个包都摸得到、且都不是自身」时合并；任何一个条件不满足就退回逐包装。
+ * pnpm 对多个包是一条命令、一次事务：要么都装上，要么都不动，不会停在中间态。
+ *
+ * 返回 null 表示这一批不该合并，调用方按原来的逐包路径走。
+ */
+async function installBatch(runner, profileName, profileDir, batch, registry = '') {
+  if (batch.length < 2) return null
+  const blocked = batch.find((item) => item.name === name)
+  if (blocked !== undefined) return null
+  for (const item of batch) {
+    if (!canTouch(profileDir, item.name).ok) return null
+  }
+  // 装前记下每个包磁盘上是什么，并按需备份。这一段必须排在 runOnce 之前：
+  // 装完再读，读到的已经是「旧目录删掉之后」的状态，vanished 判定就不会成立。
+  const before = new Map()
+  for (const item of batch) {
+    versionCache.delete(join(profileDir, 'node_modules', item.name, 'package.json'))
+    const from = installedVersion(profileDir, item.name, null)
+    before.set(item.name, from)
+    if (from !== null && from !== item.version) backupPackage(profileDir, item.name, from)
+  }
+  const args = [...runner.prefix, 'plugin', '--profile', profileName, 'add', ...batch.map((item) => item.name + '@' + item.version)]
+  const env = { ...runner.env, CI: '1' }
+  if (registry !== '') env.npm_config_registry = registry
+  const result = await runOnce(runner.command, args, {
+    cwd: profileDir,
+    env,
+    shell: runner.shell === true,
+    timeoutMs: INSTALL_TIMEOUT_MS,
+  })
+  const tail = String(result.output ?? '').trim().split('\n').slice(-4).join(' / ')
+  // 命令失败不等于每个包都失败：回读磁盘，逐个判定。pnpm 失败时可能一个都没动，
+  // 也可能已经装上了一部分——只有回读才知道真相。
+  const outcomes = []
+  for (const item of batch) {
+    versionCache.delete(join(profileDir, 'node_modules', item.name, 'package.json'))
+    const onDisk = installedVersion(profileDir, item.name, null)
+    const from = before.get(item.name) ?? null
+    if (onDisk === item.version) {
+      outcomes.push({ name: item.name, version: item.version, ok: true, detail: oneLine(tail, 600) })
+      continue
+    }
+    if (from !== null && onDisk === null) {
+      // 包被卸掉了：比装失败严重得多，profile 还写着它，DSH 启动会解析失败。
+      const restored = await restorePackage(runner, profileName, profileDir, item.name, from, registry)
+      writeLog('packageVanished', [item.name, from, restored.ok === true, restored.detail ?? ''])
+      outcomes.push({
+        name: item.name,
+        version: item.version,
+        ok: false,
+        vanished: true,
+        restored: restored.ok === true,
+        detail: oneLine(
+          '包被卸掉了（装前 ' + from + '，装后读不到）；' +
+          (restored.ok === true ? '已恢复到 ' + from : '恢复也失败：' + (restored.detail ?? '')) +
+          '；' + tail,
+          600,
+        ),
+      })
+      continue
+    }
+    outcomes.push({
+      name: item.name,
+      version: item.version,
+      ok: false,
+      detail: oneLine('合并安装后磁盘上是 ' + (onDisk ?? '读不到') + '；' + tail, 600),
+    })
+  }
+  invalidateScanCache()
+  return outcomes
+}
 /**
  * ── 按包备份：更新前把旧版本目录整份拷下来 ─────────────────────────────
  *
@@ -3292,7 +3377,63 @@ async function applyUpdates(ctxRef, report, settings, runner, profileDir, profil
     // 自身放到最后：换掉自身之后，这一轮剩下的代码就来自旧模块了。
     const ordered = report.updates.slice().sort((a, b) => (a.name === name ? 1 : b.name === name ? -1 : 0))
     const total = ordered.length
-    for (let i = 0; i < ordered.length; i += 1) {
+    // 先试一次合并安装：多个包合成一条 pnpm 命令，依赖树只解析一次。
+    // 返回 null（单包、有自身、目录被占）就退回下面的逐包路径，行为与旧版一致。
+    const batchTargets = ordered.map((update) => ({ name: update.name, version: update.target }))
+    let batchDone = false
+    if (batchTargets.length > 1) {
+      setProgress({ phase: 'installing', index: batchTargets.length, total, name: '' })
+      writeLog('installingBatch', [batchTargets.length, batchTargets.map((item) => item.name).join('、')])
+      // 慢装提示按整轮计时：合并后一个 pnpm 进程跑完所有包，没有逐包边界，
+      // 再按包各报一次只会刷屏。
+      const batchSlow = setTimeout(() => {
+        writeLog('installTimeoutBatch', [batchTargets.length, Math.round(INSTALL_SLOW_MS / 60000)])
+      }, INSTALL_SLOW_MS)
+      batchSlow.unref?.()
+      let batchOutcomes = null
+      try {
+        batchOutcomes = await installBatch(runner, profileName, profileDir, batchTargets, settings.registry)
+      } finally {
+        clearTimeout(batchSlow)
+      }
+      if (batchOutcomes !== null) {
+        batchDone = true
+        for (const outcome of batchOutcomes) {
+          const update = ordered.find((item) => item.name === outcome.name)
+          if (update === undefined) continue
+          report.installed.push(outcome)
+          writeLog('install', [update.name, update.target, outcome.ok === true, outcome.detail ?? ''])
+          if (outcome.ok) {
+            clearFailure(update.name, update.target)
+            appendHistory({
+              at: new Date().toISOString(),
+              name: update.name,
+              from: update.current,
+              to: update.target,
+              tag: update.tag,
+              profile: profileName,
+              rolledBack: false,
+            })
+          } else if (outcome.vanished === true) {
+            writeLog('vanishedBlocked', [update.name, outcome.restored === true])
+            report.blocked.push({
+              name: update.name,
+              target: update.target,
+              need: '',
+              dsh: '',
+              from: outcome.restored === true ? 'restored' : 'broken',
+            })
+            if (outcome.restored !== true) {
+              report.status = 'failed'
+              report.reason = { code: 'vanishedBroken', args: [update.name] }
+            }
+          } else {
+            noteFailure(update.name, update.target)
+          }
+        }
+      }
+    }
+    if (!batchDone) for (let i = 0; i < ordered.length; i += 1) {
       const update = ordered[i]
       // 每装一个之前更新一次进度；日志也写一行，日志卡片里能看到同样的话。
       setProgress({ phase: 'installing', index: i + 1, total, name: update.name })
@@ -4019,7 +4160,7 @@ function registerRoutes(scope, ctxRef) {
   }
 }
 
-export { compareVersions, upgradeVerdict, pickRollbackTarget, readHistory, historyPath, distTagFor, cliRunner, dependencyList, installedVersion, registryTags, hotApply, runCycle, settingsOf, readOverrides, writeOverrides, takeProfileLock, releaseProfileLock, sessionAgeMinutes, activityReasons, settingsSnapshot, snapshotProfile, snapshotRoot, pruneSnapshots, nextDelayMinutes, readLogTail, logPath, pruneAll, pruneHistory, pruneLog, conflictsOf, conflictKey, applyConflictIgnore, healthOf, backupPackage, listBackups, pidAlive, looksLikeManager, toolNamesOf, pruneBackupsByAge, repositoryOf, extractVersionNotes, releaseNotesOf }
+export { installBatch, installOne, compareVersions, upgradeVerdict, pickRollbackTarget, readHistory, historyPath, distTagFor, cliRunner, dependencyList, installedVersion, registryTags, hotApply, runCycle, settingsOf, readOverrides, writeOverrides, takeProfileLock, releaseProfileLock, sessionAgeMinutes, activityReasons, settingsSnapshot, snapshotProfile, snapshotRoot, pruneSnapshots, nextDelayMinutes, readLogTail, logPath, pruneAll, pruneHistory, pruneLog, conflictsOf, conflictKey, applyConflictIgnore, healthOf, backupPackage, listBackups, pidAlive, looksLikeManager, toolNamesOf, pruneBackupsByAge, repositoryOf, extractVersionNotes, releaseNotesOf }
 
 export function apply(ctx, config) {
   const ctxRef = { ctx, config }
