@@ -2153,7 +2153,11 @@ async function installBatch(runner, profileName, profileDir, batch, registry = '
  */
 const BACKUP_KEEP = 3
 
+// 正常运行时就是 ~/.dsh/aupdate-backups。测试把 AUPDATE_BACKUP_ROOT 指到临时目录，
+// 否则假 pnpm 造的 pkg-a/pkg-b/pkg-c 会落进真实备份目录，和真备份混在一起。
 function backupRoot() {
+  const override = process.env.AUPDATE_BACKUP_ROOT
+  if (typeof override === 'string' && override !== '') return override
   return join(dirname(settingsPath()), 'aupdate-backups')
 }
 
@@ -3531,6 +3535,12 @@ function pickRollbackTarget(rows, entryName) {
     if (item.tag === 'rollback') continue
     if (item.rolledBack === true) continue
     if (typeof item.from !== 'string' || typeof item.to !== 'string') continue
+    // from 必须是真版本号。从备份恢复写的那条历史是 from:'backup'、tag:'restore'——
+    // 它没有「之前的版本」可退，restoreBackup 的 from 只是个来源标记。
+    // 不拦住就会拿字面量 'backup' 去 pnpm install，日志里那次
+    // 「The latest release is 0.9.97」就是这么来的：dsh-free-search@backup 不存在。
+    if (parseVersion(item.from) === null) continue
+    if (parseVersion(item.to) === null) continue
     // 只有「更晚发生的、把这个版本退回去的」回滚才算消费了这条更新。
     // 光看 (包名, 版本对) 会误伤：同一对版本后来又更新过一次时，
     // 上一次的回滚记录会把新的那条也判成已经用掉。

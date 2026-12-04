@@ -9,6 +9,35 @@
 > `package.json`（是拿前一个提交的状态发布的）。因此它们**没有对应的 git tag 与 Release**，
 > 也不在下面的 `## [x.y.z]` 列表里。要装请用 npm 版本号，或直接装 latest。
 
+## [0.9.14] — 2026-12-04
+
+修一个从 0.9.2 起就存在的回滚 bug，并修掉测试污染真实备份目录的问题。
+
+### 修复
+
+- **从备份恢复之后点「回滚」，会去装一个不存在的版本**：日志 15:26:39 用户把
+  dsh-free-search 从备份恢复到 0.9.96，`restoreBackup` 写了一条历史
+  `from:'backup'`、`to:'0.9.96'`、`tag:'restore'`；15:27:44 点回滚时
+  `pickRollbackTarget` 只排除 `tag==='rollback'`，选中了这行，于是拿字面量
+  `'backup'` 去 `pnpm install`——pnpm 报「The latest release is 0.9.97」，
+  因为 `dsh-free-search@backup` 不存在。从备份恢复不是一次「从 A 升到 B」的更新，
+  它没有可回滚的 `from`，`from` 只是来源标记。
+- **改法**：回滚目标要求 `from` 与 `to` 都必须是能被解析的版本号，任何来源标记
+  或脏值都会被跳过，改为选下一条真正有版本号的更新行；一条都没有时明确返回
+  「没有可回滚的记录」，而不是拿脏值去撞 pnpm。
+- **测试污染真实备份目录**：0.9.13 的合并安装测试直接 import 真模块，
+  `backupPackage` 走的 `backupRoot()` 固定指向 `~/.dsh/aupdate-backups`，
+  于是假包 pkg-a/pkg-b/pkg-c 的备份落进了真实备份目录（每个只有 1 个
+  package.json，时间戳与那次测试吻合）。已从真实目录清掉这三个假包，
+  `backupRoot()` 新增 `AUPDATE_BACKUP_ROOT` 环境变量重定向，测试在 import 前设置。
+
+### 测试
+
+- 新增 `aupdate-0914-test.mjs`（14 例）：第一组直接复现日志里那条 restore 行、
+  断言它不再被选中并改选真版本号的行；另覆盖只有 restore 行、非版本号 from/to
+  （backup/unknown/latest/link: 等）被拦住、已回滚过的行不重复回滚。
+- 全部 15 个测试文件通过；`check-repository.mjs` 通过。
+
 ## [0.9.13] — 2026-12-04
 
 安装效率优化。一轮里多个包合成一次 pnpm 调用，依赖树只解析一次。
