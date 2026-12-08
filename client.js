@@ -192,6 +192,18 @@ window.__ModuleLoader__.load({
         backupRestoreConfirm: '确认恢复？',
         backupRestoreDone: '已从备份恢复到 {v}',
         backupRestoreFail: '恢复失败',
+        snapshotTitle: '整包版本快照',
+        snapshotHint: '一键记下当前所有已装插件的版本，之后可以一键把那套版本组合装回去。换机器、批量试新版本之前先拍一张',
+        snapshotCreate: '备份当前版本',
+        snapshotEmpty: '还没有快照',
+        snapshotOf: '{n} 个插件',
+        snapshotCreated: '已备份 {n} 个插件的版本',
+        snapshotCreateFail: '备份失败',
+        snapshotRestore: '恢复到这套版本',
+        snapshotRestoreConfirm: '确认恢复？',
+        snapshotRestoreDone: '已恢复 {ok} 个，失败 {bad} 个',
+        snapshotRestoreNoop: '当前版本已与这份快照一致，没有需要装的',
+        snapshotRestoreFail: '恢复失败',
         backupNoCli: '找不到 dsh 命令行入口',
         healthTitle: '插件体检',
         healthHint: '检查已装插件的 DSH 兼容性、目录是否在盘上、历史加载状态',
@@ -455,6 +467,18 @@ window.__ModuleLoader__.load({
         backupRestoreConfirm: 'Restore?',
         backupRestoreDone: 'Restored {v} from backup',
         backupRestoreFail: 'Restore failed',
+        snapshotTitle: 'Version snapshot',
+        snapshotHint: 'Records the version of every installed plugin in one click, and can put that exact set back later. Take one before a batch upgrade or when moving machines',
+        snapshotCreate: 'Back up current versions',
+        snapshotEmpty: 'No snapshots yet',
+        snapshotOf: '{n} plugins',
+        snapshotCreated: 'Recorded {n} plugin versions',
+        snapshotCreateFail: 'Backup failed',
+        snapshotRestore: 'Restore this set',
+        snapshotRestoreConfirm: 'Restore?',
+        snapshotRestoreDone: 'Restored {ok}, failed {bad}',
+        snapshotRestoreNoop: 'Everything already matches this snapshot',
+        snapshotRestoreFail: 'Restore failed',
         backupNoCli: 'dsh CLI entry not found',
         healthTitle: 'Plugin health',
         healthHint: 'Checks DSH compatibility, whether the directory is on disk, and past load failures',
@@ -2169,6 +2193,104 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * 「整包版本快照」：一键记下所有已装插件的版本，一键把那套组合装回去。
+     *
+     * 和「按包备份」分工不同：那个存目录内容、救单个包；这个存版本清单、
+     * 把整套版本组合搬回去。换机器、批量试新版本之前先拍一张。
+     */
+    function VersionSnapshotCard(props) {
+      useLang()
+      const [busy, setBusy] = useState('')
+      const [confirming, setConfirming] = useState('')
+      const [hint, setHint] = useState('')
+      const rows = Array.isArray(props.state?.versionSnapshots) ? props.state.versionSnapshots : []
+
+      const create = async () => {
+        if (busy !== '') return
+        setBusy('create')
+        setHint('')
+        try {
+          const response = await fetch(endpoint('snapshots') + langQuery(), {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', accept: 'application/json' },
+            body: JSON.stringify({}),
+          })
+          const payload = await response.json().catch(() => null)
+          setHint(response.ok
+            ? T.snapshotCreated.replace('{n}', String(payload?.count ?? 0))
+            : T.snapshotCreateFail + (payload?.reason?.code === 'snapshotEmpty' ? ' · ' + T.snapshotEmpty : ''))
+          if (typeof props.onReload === 'function') await props.onReload()
+        } catch {
+          setHint(T.snapshotCreateFail)
+        } finally {
+          setBusy('')
+        }
+      }
+
+      const restore = async (id) => {
+        if (busy !== '') return
+        if (confirming !== id) { setConfirming(id); setHint(''); return }
+        setConfirming('')
+        setBusy(id)
+        setHint('')
+        try {
+          const response = await fetch(endpoint('snapshots/restore') + langQuery(), {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', accept: 'application/json' },
+            body: JSON.stringify({ id }),
+          })
+          const payload = await response.json().catch(() => null)
+          if (!response.ok) {
+            setHint(T.snapshotRestoreFail + (payload?.reason ? ' · ' + payload.reason : ''))
+          } else if ((payload?.changed ?? 0) === 0) {
+            setHint(T.snapshotRestoreNoop)
+          } else {
+            setHint(T.snapshotRestoreDone
+              .replace('{ok}', String(payload?.applied ?? 0))
+              .replace('{bad}', String(payload?.failed ?? 0)))
+          }
+          if (typeof props.onReload === 'function') await props.onReload()
+        } catch {
+          setHint(T.snapshotRestoreFail)
+        } finally {
+          setBusy('')
+        }
+      }
+
+      return h('div', { className: S.card },
+        h('h3', { className: S.h }, T.snapshotTitle),
+        h('p', { className: S.hint }, T.snapshotHint),
+        h('div', { className: S.actions },
+          h('button', {
+            type: 'button',
+            className: S.btnPrimary,
+            disabled: busy !== '',
+            onClick: () => void create(),
+          }, busy === 'create' ? T.running : T.snapshotCreate),
+        ),
+        rows.length === 0
+          ? h('span', { className: S.status }, T.snapshotEmpty)
+          : h('div', { className: S.rec },
+              rows.map((row) => h('div', { key: row.id, className: S.row },
+                h('div', { className: S.pkgName, style: { flex: '1 1 auto', minWidth: 0 } },
+                  h('span', { title: row.id }, String(row.at ?? '').replace('T', ' ').slice(0, 16)),
+                  h('span', { className: S.hint, style: { marginLeft: '6px' } }, T.snapshotOf.replace('{n}', String(row.count ?? 0))),
+                ),
+                h('div', { className: S.vact },
+                  h('button', {
+                    type: 'button',
+                    className: confirming === row.id ? S.btnPrimary : S.btn,
+                    disabled: busy !== '',
+                    onClick: () => void restore(row.id),
+                  }, busy === row.id ? T.running : (confirming === row.id ? T.snapshotRestoreConfirm : T.snapshotRestore)),
+                ),
+              )),
+            ),
+        hint ? h('span', { className: S.status }, hint) : null,
+      )
+    }
+
+    /**
      * 「插件体检」与「冲突提示」。
      *
      * 体检只用拿得到的事实：本地 manifest、目录是否在盘上、历史加载失败、engines.dsh。
@@ -2935,6 +3057,7 @@ window.__ModuleLoader__.load({
         h(HistoryCard, { state: state, busy: busy !== '', onReload: reload }),
         // 备份与体检紧跟更新记录：它们回答的是同一个问题——「刚才动了什么、现在健不健康」。
         h(BackupCard, { state: state, onReload: reload }),
+        h(VersionSnapshotCard, { state: state, onReload: reload }),
         h(HealthCard, { state: state, onIgnoreConflict: ignoreConflict, busy: busy !== '' }),
         h(LogCard, null),
         h(AboutCard, { version: state?.version, dshVersion: state?.dshVersion }),

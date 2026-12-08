@@ -2335,6 +2335,183 @@ async function restoreBackup(ctxRef, pkgName, version) {
 }
 
 /**
+ * ── 整包版本快照：一键备份 / 一键恢复所有已装插件的版本 ─────────────────
+ *
+ * 和上面「按包备份」分工不同，两个都要有：
+ *   - 按包备份存的是**目录内容**，用来救单个包（离线、不依赖源）；
+ *   - 版本快照存的是**版本清单**，用来把整套版本组合搬回去。
+ * 换机器、批量试新版本、或者被一次批量升级搞乱了，靠的是后者：
+ * 它不复制几百 MB 的 node_modules，只记「哪个包装的哪一版」。
+ *
+ * 恢复走 pnpm 安装而不是拷目录：目标版本不一定在本机备份里，
+ * 而 pnpm 能拿到任何还留在源上的版本。已经与目标一致的包完全不动。
+ */
+const VERSION_SNAPSHOT_KEEP = 10
+
+// 正常运行时是 ~/.dsh/aupdate-version-snapshots。测试把 AUPDATE_VERSION_SNAPSHOT_ROOT
+// 指到临时目录，避免把测试快照写进真实目录。
+function versionSnapshotRoot() {
+  const override = process.env.AUPDATE_VERSION_SNAPSHOT_ROOT
+  if (typeof override === 'string' && override !== '') return override
+  return join(dirname(settingsPath()), 'aupdate-version-snapshots')
+}
+
+function versionSnapshotFile(id) {
+  const text = String(id ?? '')
+  // id 直接来自界面/URL，必须挡住路径穿越与脏值：只允许时间戳那种字符，
+  // 且必须以数字开头（时间戳的年份）——这样 '..'、'.' 这类值一律进不来。
+  if (!/^[0-9][0-9A-Za-z._-]{0,79}$/u.test(text)) return null
+  return join(versionSnapshotRoot(), text + '.json')
+}
+
+/** 列出所有版本快照，新的在前。 */
+function listVersionSnapshots() {
+  const rows = []
+  try {
+    const root = versionSnapshotRoot()
+    for (const entry of readdirSync(root, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith('.json')) continue
+      const raw = readJson(join(root, entry.name))
+      if (raw === null || !Array.isArray(raw.packages)) continue
+      rows.push({
+        id: entry.name.replace(/\.json$/u, ''),
+        at: typeof raw.at === 'string' ? raw.at : '',
+        count: raw.packages.length,
+        dsh: typeof raw.dsh === 'string' ? raw.dsh : '',
+        note: typeof raw.note === 'string' ? raw.note : '',
+      })
+    }
+  } catch {}
+  // 文件名就是时间戳，倒序即时间倒序；不靠 mtime，复制过来的文件也不会排错。
+  rows.sort((a, b) => (a.id < b.id ? 1 : a.id > b.id ? -1 : 0))
+  return rows
+}
+
+function pruneVersionSnapshots() {
+  try {
+    const root = versionSnapshotRoot()
+    for (const stale of listVersionSnapshots().slice(VERSION_SNAPSHOT_KEEP)) {
+      rmSync(join(root, stale.id + '.json'), { force: true })
+    }
+  } catch {}
+}
+
+/**
+ * 拍一张版本快照。
+ *
+ * 只记「目录在盘上、且有可解析版本号」的包：缺失的包装回去没有意义，
+ * 写进清单反而会让恢复时去装一个本来就不该存在的依赖。
+ */
+function createVersionSnapshot(ctxRef, note = '') {
+  const profileDir = profileDirOf(ctxRef.ctx)
+  const packages = []
+  for (const row of dependencyFacts(profileDir)) {
+    if (row.present !== true) continue
+    const version = typeof row.version === 'string' ? row.version.trim() : ''
+    if (parseVersion(version) === null) continue
+    packages.push({ name: row.name, version })
+  }
+  if (packages.length === 0) return { ok: false, reason: { code: 'snapshotEmpty' } }
+  const id = new Date().toISOString().replace(/[:.]/gu, '-')
+  const file = versionSnapshotFile(id)
+  if (file === null) return { ok: false, reason: { code: 'snapshotFailed' } }
+  try {
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, JSON.stringify({
+      at: new Date().toISOString(),
+      dsh: dshVersion() ?? '',
+      note: String(note ?? '').slice(0, 120),
+      packages,
+    }, null, 2) + '\n', 'utf8')
+  } catch (error) {
+    writeLog('snapshotSaveFailed', [oneLine(error?.message ?? error, 160)])
+    return { ok: false, reason: { code: 'snapshotFailed' } }
+  }
+  pruneVersionSnapshots()
+  writeLog('versionSnapshot', [id, packages.length])
+  return { ok: true, id, count: packages.length }
+}
+
+function readVersionSnapshot(id) {
+  const file = versionSnapshotFile(id)
+  if (file === null || !existsSync(file)) return null
+  const raw = readJson(file)
+  if (raw === null || !Array.isArray(raw.packages)) return null
+  return raw
+}
+
+/**
+ * 按版本快照恢复。
+ *
+ * 只装「与目标不一致」的包，一致的完全不动——一次恢复不该把几十个包
+ * 全部重装一遍。自身排最后：换掉自身之后这一轮剩下的代码就来自旧模块了。
+ * 整段过程持 profile 锁，与定时轮次、切版本、卸载互斥。
+ */
+async function restoreVersionSnapshot(ctxRef, id) {
+  const snapshot = readVersionSnapshot(id)
+  if (snapshot === null) return { ok: false, reason: { code: 'snapshotMissing', args: [String(id ?? '')] } }
+  const settings = settingsOf(ctxRef.config)
+  const profileDir = profileDirOf(ctxRef.ctx)
+  const profileName = basename(profileDir)
+  const runner = cliRunner()
+  if (runner === null) return { ok: false, reason: { code: 'noCli' } }
+  // 先算差异：已经在目标版本上的包不进计划。
+  const plan = []
+  for (const item of snapshot.packages) {
+    const name = typeof item?.name === 'string' ? item.name : ''
+    const version = typeof item?.version === 'string' ? item.version : ''
+    if (name === '' || parseVersion(version) === null) continue
+    const current = installedVersion(profileDir, name, null)
+    if (current === version) continue
+    plan.push({ name, version, from: typeof current === 'string' ? current : '' })
+  }
+  if (plan.length === 0) {
+    writeLog('snapshotRestoreNoop', [String(id ?? '')])
+    return { ok: true, id, changed: 0, failed: 0, reload: 'skipped' }
+  }
+  const lock = takeProfileLock(profileDir, new Date())
+  if (!lock.ok) return { ok: false, reason: lock.reason }
+  try {
+    // 恢复前也留一份现场：恢复本身也是一次批量改动，出问题要能退。
+    const snapshotBefore = snapshotProfile(profileDir, new Date())
+    if (snapshotBefore !== null) writeLog('snapshotTaken', [snapshotBefore.dir, snapshotBefore.files])
+    const results = []
+    const selfLast = plan.slice().sort((a, b) => (a.name === name ? 1 : b.name === name ? -1 : 0))
+    for (const item of selfLast) {
+      const outcome = await installOne(runner, profileName, profileDir, item.name, item.version, settings.registry)
+      results.push({ name: item.name, from: item.from, to: item.version, ok: outcome.ok === true, detail: outcome.detail ?? '' })
+      writeLog('install', [item.name, item.version, outcome.ok === true, outcome.detail ?? ''])
+      if (outcome.ok) {
+        clearFailure(item.name, item.version)
+        appendHistory({
+          at: new Date().toISOString(),
+          name: item.name,
+          from: item.from,
+          to: item.version,
+          tag: 'snapshot',
+          profile: profileName,
+          rolledBack: false,
+        })
+      } else if (outcome.policy !== undefined && outcome.policy !== null) {
+        // 策略拒绝：pnpm 已把 pin 与锁文件改脏，必须还原（同 0.9.16 的处理）。
+        restoreManifests(profileDir, snapshotBefore?.dir ?? '')
+      } else if (outcome.vanished !== true) {
+        noteFailure(item.name, item.version)
+      }
+    }
+    const okCount = results.filter((row) => row.ok).length
+    const failed = results.length - okCount
+    let reload = { status: 'skipped', reason: { code: 'reloadOff' } }
+    if (okCount > 0 && settings.hotReload) reload = await hotApply(ctxRef.ctx, [])
+    writeLog('snapshotRestored', [String(id ?? ''), okCount, failed, reload?.status ?? 'none'])
+    return { ok: okCount > 0, id, changed: plan.length, applied: okCount, failed, reload: reload?.status ?? 'off', results }
+  } finally {
+    releaseProfileLock(lock)
+  }
+}
+
+
+/**
  * ── 插件体检与冲突提示 ────────────────────────────────────────────────
  *
  * 能做准的只有「拿得到的事实」：profile 声明的依赖、node_modules 里的真实目录、
@@ -3986,6 +4163,8 @@ function settingsSnapshot(config, ctxRef, lang) {
     snapshotPath: snapshotRoot(),
     // 按包备份：界面要能列出「这个包还留过哪几份」，恢复按钮就从这里出。
     backups: scan.backups,
+    // 整包版本快照：只有清单（id/时间/包数），不含包体，几十字节一条。
+    versionSnapshots: listVersionSnapshots(),
     // 体检与冲突：确定性的事实直接展示，启发式的项明确标成「提示」。
     health: scan.health,
     // 只返回未被忽略的：忽略的意思是「别再出现在我眼前」。
@@ -4176,6 +4355,38 @@ function registerRoutes(scope, ctxRef) {
           sendJson(res, 200, { ok: true, key, ignored: !undo, settings: settingsSnapshot(ctxRef.config, ctxRef, url.searchParams.get('lang')) })
           return
         }
+        if (suffix === '/snapshots') {
+          // 拍一张版本快照：把当前所有已装插件的版本记下来。
+          const body = await readBody(req)
+          const outcome = createVersionSnapshot(ctxRef, typeof body?.note === 'string' ? body.note : '')
+          writeLog('snapshotCreateRequest', [outcome.ok === true, outcome.id ?? (outcome.reason?.code ?? '')])
+          sendJson(res, outcome.ok ? 200 : 409, {
+            ...outcome,
+            snapshots: listVersionSnapshots(),
+          })
+          return
+        }
+        if (suffix === '/snapshots/restore') {
+          // 按某张快照恢复：只装与目标不一致的包，一致的完全不动。
+          const body = await readBody(req)
+          const id = typeof body?.id === 'string' ? body.id : ''
+          if (id === '') {
+            sendJson(res, 400, { error: 'missing id' })
+            return
+          }
+          try {
+            const outcome = await restoreVersionSnapshot(ctxRef, id)
+            sendJson(res, outcome.ok ? 200 : 409, {
+              ...outcome,
+              reason: outcome.reason === undefined ? '' : renderReason(outcome.reason, url.searchParams.get('lang')),
+              snapshots: listVersionSnapshots(),
+            })
+          } catch (error) {
+            writeLog('snapshotRestoreFailed', [id, oneLine(error?.message ?? error, 200)])
+            sendJson(res, 500, { error: 'internal' })
+          }
+          return
+        }
         if (suffix === '/restore') {
           // 从按包备份里把某个版本目录原样搬回 node_modules。
           // 不重新跑 pnpm、不碰网络，比回滚那次安装快得多。
@@ -4302,7 +4513,7 @@ function registerRoutes(scope, ctxRef) {
   }
 }
 
-export { restoreManifests, splitAnswers, policyRejectionOf, installBatch, installOne, compareVersions, upgradeVerdict, pickRollbackTarget, readHistory, historyPath, distTagFor, cliRunner, dependencyList, installedVersion, registryTags, hotApply, runCycle, settingsOf, readOverrides, writeOverrides, takeProfileLock, releaseProfileLock, sessionAgeMinutes, activityReasons, settingsSnapshot, snapshotProfile, snapshotRoot, pruneSnapshots, nextDelayMinutes, readLogTail, logPath, pruneAll, pruneHistory, pruneLog, conflictsOf, conflictKey, applyConflictIgnore, healthOf, backupPackage, listBackups, pidAlive, looksLikeManager, toolNamesOf, pruneBackupsByAge, repositoryOf, extractVersionNotes, releaseNotesOf }
+export { createVersionSnapshot, listVersionSnapshots, restoreVersionSnapshot, versionSnapshotFile, restoreManifests, splitAnswers, policyRejectionOf, installBatch, installOne, compareVersions, upgradeVerdict, pickRollbackTarget, readHistory, historyPath, distTagFor, cliRunner, dependencyList, installedVersion, registryTags, hotApply, runCycle, settingsOf, readOverrides, writeOverrides, takeProfileLock, releaseProfileLock, sessionAgeMinutes, activityReasons, settingsSnapshot, snapshotProfile, snapshotRoot, pruneSnapshots, nextDelayMinutes, readLogTail, logPath, pruneAll, pruneHistory, pruneLog, conflictsOf, conflictKey, applyConflictIgnore, healthOf, backupPackage, listBackups, pidAlive, looksLikeManager, toolNamesOf, pruneBackupsByAge, repositoryOf, extractVersionNotes, releaseNotesOf }
 
 export function apply(ctx, config) {
   const ctxRef = { ctx, config }

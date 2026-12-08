@@ -26,6 +26,7 @@ The **Versions** tab in the plugins page is the main screen: toolbar, four statu
 - **Version management**: lists every installable version, pre-checks host compatibility and marks versions that cannot run here, one-click switch and rollback from history.
 - **Per-version notes**: every version row expands to that version's release notes (CHANGELOG or GitHub Release), fetched only on demand.
 - **Pre-upgrade backups**: the old package directory is backed up before each upgrade and can be restored in one click; backups, history and logs are pruned by retention.
+- **Version snapshots**: record the version of every installed plugin in one click and put that exact set back later; only packages that differ are installed, the rest are left alone. Take one before a batch upgrade or when moving machines.
 - **Health checks**: multiple updaters, patch entry-id collisions, duplicate tool names and missing directories — each hint can be ignored and restored.
 - **Safety rails**: a profile snapshot before touching anything, on-disk version read-back after each serial install, automatic recovery of vanished packages, compatibility pre-checks before the bundle is unloaded.
 - **One-click uninstall**: remove a plugin straight from the versions tab, through the same channel and lock as installs.
@@ -41,7 +42,7 @@ https://github.com/CalmSun/dsh-aupdate
 Or from the command line for a profile you control:
 
 ```sh
-dsh plugin --profile desktop add dsh-aupdate@0.9.16
+dsh plugin --profile desktop add dsh-aupdate@0.9.20
 ```
 
 Restart DSH once afterwards (the host half loads on the next generation); then change settings from the `dsh-aupdate` row in the plugins page. The plugin queues itself last so it cannot swap itself out mid-update.
@@ -50,7 +51,7 @@ Restart DSH once afterwards (the host half loads on the next generation); then c
 
 | Item | Current source of truth |
 | --- | --- |
-| Source version | `0.9.16` · see [package.json](package.json) |
+| Source version | `0.9.20` · see [package.json](package.json) |
 | Distribution | `npm` · [Releases](https://github.com/CalmSun/dsh-aupdate/releases) |
 | Declared DSH range | `engines.dsh: >=0.2.0-rc.1` |
 | Host Node.js | Not declared separately; follows the host |
