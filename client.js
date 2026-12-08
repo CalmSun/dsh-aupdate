@@ -209,6 +209,9 @@ window.__ModuleLoader__.load({
         snapshotLegacy: '旧快照：只有版本清单',
         snapshotExport: '导出',
         snapshotImport: '导入快照',
+        snapshotPath: '保存位置：{p}',
+        backupRootLabel: '备份目录',
+        backupRootHint: '留空用默认的 ~/.dsh。填绝对路径（如 D:\\dsh-backup）会把按包备份、版本快照与 manifest 快照都改存到那里；已有的旧文件不会自动搬过去',
         snapshotImported: '已导入 {n} 个插件（配置 {c}、数据 {d} 个文件），可在列表里点恢复',
         snapshotImportFail: '导入失败',
         snapshotImportBad: '不是有效的快照文件',
@@ -492,6 +495,9 @@ window.__ModuleLoader__.load({
         snapshotLegacy: 'Older snapshot: versions only',
         snapshotExport: 'Export',
         snapshotImport: 'Import snapshot',
+        snapshotPath: 'Saved to: {p}',
+        backupRootLabel: 'Backup directory',
+        backupRootHint: 'Leave empty for ~/.dsh. An absolute path (e.g. D:\\dsh-backup) moves package backups, version snapshots and manifest snapshots there; existing files are not moved automatically',
         snapshotImported: 'Imported {n} plugins (config {c}, {d} data files); restore it from the list',
         snapshotImportFail: 'Import failed',
         snapshotImportBad: 'Not a valid snapshot file',
@@ -1564,6 +1570,21 @@ window.__ModuleLoader__.load({
               )
             : null,
           h(SwitchRow, { label: T.compatCheck, hint: T.compatCheckHint, value: draft.compatCheck !== false, onChange: (v) => patch('compatCheck', v) }),
+          // 备份目录：留空就是默认的 ~/.dsh。改这里会同时移动按包备份、
+          // 版本快照与 manifest 快照三类落盘（日志仍在 ~/.dsh/aupdate.log）。
+          h('div', { className: S.row },
+            h('div', { className: S.labelBox },
+              h('span', { className: S.label }, T.backupRootLabel),
+              h('span', { className: S.hint }, T.backupRootHint),
+            ),
+            h('input', {
+              type: 'text',
+              value: draft.backupRoot ?? '',
+              placeholder: state?.paths?.backups ?? '',
+              onChange: (event) => patch('backupRoot', event.target.value),
+              className: S.url,
+            }),
+          ),
           // 这两项是只读的现场信息：出问题时第一句话就是「你的 DSH 是哪个版本、走的哪个源」。
           h('div', { className: S.meta },
             h('span', null, T.dshVersion + ': ' + (state?.dshVersion ?? '—')),
@@ -2326,6 +2347,9 @@ window.__ModuleLoader__.load({
       return h('div', { className: S.card },
         h('h3', { className: S.h }, T.snapshotTitle),
         h('p', { className: S.hint }, T.snapshotHint),
+        // 保存位置直接写出来：以前只在后台落盘、界面不说，用户没法确认存哪了。
+        h('p', { className: S.hint },
+          T.snapshotPath.replace('{p}', String(props.state?.paths?.versionSnapshots ?? '—'))),
         h('div', { className: S.actions },
           h('button', {
             type: 'button',
@@ -2350,7 +2374,9 @@ window.__ModuleLoader__.load({
           : h('div', { className: S.rec },
               rows.map((row) => h('div', { key: row.id, className: S.row },
                 h('div', { className: S.pkgName, style: { flex: '1 1 auto', minWidth: 0 } },
-                  h('span', { title: row.id }, String(row.at ?? '').replace('T', ' ').slice(0, 16)),
+                  // at 存的是 UTC；直接截断会显示成 UTC，比本地时间慢 8 小时。
+                  // 统一走 formatWhen（本地时区），与其它时间显示一致。
+                  h('span', { title: row.id }, formatWhen(row.at)),
                   h('span', { className: S.hint, style: { marginLeft: '6px' } },
                     T.snapshotOf
                       .replace('{n}', String(row.count ?? 0))

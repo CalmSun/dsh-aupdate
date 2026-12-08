@@ -639,6 +639,9 @@ const OVERRIDEABLE = [
   // 被用户忽略的冲突提示：按「类型 + 涉及包名」存，忽略的是这条结论，
   // 而不是那个包——同一个包在别的检查里出问题仍然要报。
   'conflictIgnore',
+  // 备份根目录。空 = ~/.dsh（默认）。四类落盘（manifest 快照、按包备份、
+  // 版本快照、日志）都从它派生，换盘符或换目录时改这一处即可。
+  'backupRoot',
 ]
 
 /** 四种调度模式。minutes 是原来的「间隔 N 分钟」，其余照抄竞品。 */
@@ -715,6 +718,9 @@ function readOverrides() {
 function writeOverrides(patch) {
   const current = { ...readOverrides() }
   const next = { ...current }
+  // 有些键的合法结果就是「不存在」（例如清空 backupRoot 表示回到默认目录）。
+  // 单看 next[key] 会把这种正确结果误报成「没存下来」，所以单独记一笔。
+  const handled = new Set()
   for (const key of OVERRIDEABLE) {
     if (patch === null || typeof patch !== 'object' || patch[key] === undefined) continue
     const raw = patch[key]
@@ -735,6 +741,14 @@ function writeOverrides(patch) {
       if (!Number.isFinite(value)) continue
       const days = Math.round(value)
       if (RETENTION_CHOICES.includes(days)) next[key] = days
+      continue
+    }
+    if (key === 'backupRoot') {
+      const cleaned = cleanBackupRoot(raw)
+      if (cleaned === null) continue
+      handled.add(key)
+      if (cleaned === '') delete next[key]
+      else next[key] = cleaned
       continue
     }
     if (key === 'dailyAt') {
@@ -781,7 +795,7 @@ function writeOverrides(patch) {
   // 传了、也是可覆盖的键，但一个都没落下来：记一条，别再静默成功。
   // 上面那类「字符串键没有分支」的 bug 只有日志能提前暴露。
   const asked = Object.keys(patch ?? {})
-  const landed = asked.filter((key) => OVERRIDEABLE.includes(key) && next[key] !== undefined)
+  const landed = asked.filter((key) => OVERRIDEABLE.includes(key) && (next[key] !== undefined || handled.has(key)))
   if (asked.length > 0 && landed.length === 0) {
     writeLog('settingsDropped', [asked])
   }
@@ -867,6 +881,8 @@ function settingsOf(config) {
     intervalMinutes: numberSetting(config, 'intervalMinutes', 1440, 10, 10080),
     firstDelayMinutes: numberSetting(config, 'firstDelayMinutes', 5, 0, 1440),
     exclude: stringList(config?.exclude),
+    // 备份根目录（空 = 默认 ~/.dsh）。四类落盘目录都从它派生。
+    backupRoot: typeof config?.backupRoot === 'string' ? config.backupRoot : '',
     // 默认允许跨大版本：这些都是 0.x 插件，按 semver 卡大版本等于几乎不更新。
     allowMajor: booleanSetting(config, 'allowMajor', true),
     // 默认不装预发布。注意：走 next 标签的包（@deepseek-ai/dsh-*）是显式选择，
@@ -3292,9 +3308,31 @@ const SNAPSHOT_KEEP = 3
  * 所有备份/快照目录都从它派生，测试用 AUPDATE_HOME 指到临时目录，
  * 这样一次设置就能隔离全部四类落盘（manifest 快照、按包备份、版本快照、日志）。
  */
+/**
+ * 把设置里的「备份目录」规范化成绝对路径。
+ *
+ * 返回 '' 表示用默认目录；返回 null 表示这个值不合法、应当忽略（不落盘）。
+ * 规则：支持 ~ 展开、Windows 盘符与 POSIX 绝对路径；拒绝相对路径与含 .. 的，
+ * 免得用户填个 "./x" 之后备份散落到进程工作目录里。
+ */
+function cleanBackupRoot(raw) {
+  const text = typeof raw === 'string' ? raw.trim() : ''
+  if (text === '') return ''
+  if (text.includes('..')) return null
+  const expanded = text.startsWith('~') ? join(homedir(), text.slice(1)) : text
+  if (!/^(?:[A-Za-z]:[\\/]|[\\/])/u.test(expanded)) return null
+  // 去掉尾部分隔符，避免 join 出双斜杠。
+  return expanded.replace(/[\\/]+$/u, '') || null
+}
+
 function aupdateHome() {
   const override = process.env.AUPDATE_HOME
   if (typeof override === 'string' && override !== '') return override
+  // 设置里的备份目录优先于默认的 ~/.dsh。
+  try {
+    const configured = cleanBackupRoot(readOverrides().backupRoot)
+    if (typeof configured === 'string' && configured !== '') return configured
+  } catch {}
   return dirname(settingsPath())
 }
 
@@ -4441,6 +4479,12 @@ function settingsSnapshot(config, ctxRef, lang) {
     failurePath: failurePath(),
     // 动手前留的现场：设置页把它显示出来，出问题时有地方可查。
     snapshotPath: snapshotRoot(),
+    // 三个实际落盘目录：界面直接显示，用户不用去猜「到底存哪儿了」。
+    paths: {
+      backups: backupRoot(),
+      versionSnapshots: versionSnapshotRoot(),
+      snapshots: snapshotRoot(),
+    },
     // 按包备份：界面要能列出「这个包还留过哪几份」，恢复按钮就从这里出。
     backups: scan.backups,
     // 整包版本快照：只有清单（id/时间/包数），不含包体，几十字节一条。
@@ -4823,7 +4867,7 @@ function registerRoutes(scope, ctxRef) {
   }
 }
 
-export { importVersionSnapshot, createVersionSnapshot, listVersionSnapshots, restoreVersionSnapshot, versionSnapshotFile, dataNameKeys, dataFilesOf, aupdateHome, restoreManifests, splitAnswers, policyRejectionOf, installBatch, installOne, compareVersions, upgradeVerdict, pickRollbackTarget, readHistory, historyPath, distTagFor, cliRunner, dependencyList, installedVersion, registryTags, hotApply, runCycle, settingsOf, readOverrides, writeOverrides, takeProfileLock, releaseProfileLock, sessionAgeMinutes, activityReasons, settingsSnapshot, snapshotProfile, snapshotRoot, pruneSnapshots, nextDelayMinutes, readLogTail, logPath, pruneAll, pruneHistory, pruneLog, conflictsOf, conflictKey, applyConflictIgnore, healthOf, backupPackage, listBackups, pidAlive, looksLikeManager, toolNamesOf, pruneBackupsByAge, repositoryOf, extractVersionNotes, releaseNotesOf }
+export { cleanBackupRoot, versionSnapshotRoot, backupRoot, importVersionSnapshot, createVersionSnapshot, listVersionSnapshots, restoreVersionSnapshot, versionSnapshotFile, dataNameKeys, dataFilesOf, aupdateHome, restoreManifests, splitAnswers, policyRejectionOf, installBatch, installOne, compareVersions, upgradeVerdict, pickRollbackTarget, readHistory, historyPath, distTagFor, cliRunner, dependencyList, installedVersion, registryTags, hotApply, runCycle, settingsOf, readOverrides, writeOverrides, takeProfileLock, releaseProfileLock, sessionAgeMinutes, activityReasons, settingsSnapshot, snapshotProfile, snapshotRoot, pruneSnapshots, nextDelayMinutes, readLogTail, logPath, pruneAll, pruneHistory, pruneLog, conflictsOf, conflictKey, applyConflictIgnore, healthOf, backupPackage, listBackups, pidAlive, looksLikeManager, toolNamesOf, pruneBackupsByAge, repositoryOf, extractVersionNotes, releaseNotesOf }
 
 export function apply(ctx, config) {
   const ctxRef = { ctx, config }
