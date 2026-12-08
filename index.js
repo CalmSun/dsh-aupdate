@@ -2209,7 +2209,7 @@ const BACKUP_KEEP = 3
 function backupRoot() {
   const override = process.env.AUPDATE_BACKUP_ROOT
   if (typeof override === 'string' && override !== '') return override
-  return join(dirname(settingsPath()), 'aupdate-backups')
+  return join(aupdateHome(), 'aupdate-backups')
 }
 
 /** scoped 包名带 '/'，不能直接当目录名；换成百分号转义，恢复时按同样规则还原。 */
@@ -2353,7 +2353,7 @@ const VERSION_SNAPSHOT_KEEP = 10
 function versionSnapshotRoot() {
   const override = process.env.AUPDATE_VERSION_SNAPSHOT_ROOT
   if (typeof override === 'string' && override !== '') return override
-  return join(dirname(settingsPath()), 'aupdate-version-snapshots')
+  return join(aupdateHome(), 'aupdate-version-snapshots')
 }
 
 function versionSnapshotFile(id) {
@@ -2377,6 +2377,11 @@ function listVersionSnapshots() {
         id: entry.name.replace(/\.json$/u, ''),
         at: typeof raw.at === 'string' ? raw.at : '',
         count: raw.packages.length,
+        // 配置条数与数据文件数是 0.9.21 起才有的字段；老快照读出来就是 0，
+        // 界面据此显示「只有版本清单」，不会误导成「备份了配置」。
+        configBytes: typeof raw.cordisPatch === 'string' ? Buffer.byteLength(raw.cordisPatch) : 0,
+        bytes: (() => { try { return statSync(join(root, entry.name)).size } catch { return 0 } })(),
+        data: Array.isArray(raw.data) ? raw.data.length : 0,
         dsh: typeof raw.dsh === 'string' ? raw.dsh : '',
         note: typeof raw.note === 'string' ? raw.note : '',
       })
@@ -2387,12 +2392,22 @@ function listVersionSnapshots() {
   return rows
 }
 
+// 张数之外再压一道总量：配置整份存以后单张可能到几十 KB，数据文件多的能到几 MB。
+// 10 张 × 几 MB 会悄悄吃掉几十 MB，所以超过 120MB 就从最旧的开始删。
+const VERSION_SNAPSHOT_TOTAL_BYTES = 120 * 1024 * 1024
+
 function pruneVersionSnapshots() {
   try {
     const root = versionSnapshotRoot()
-    for (const stale of listVersionSnapshots().slice(VERSION_SNAPSHOT_KEEP)) {
-      rmSync(join(root, stale.id + '.json'), { force: true })
+    const rows = listVersionSnapshots()
+    const drop = new Set(rows.slice(VERSION_SNAPSHOT_KEEP).map((row) => row.id))
+    let total = 0
+    for (const row of rows) {
+      if (drop.has(row.id)) continue
+      total += row.bytes ?? 0
+      if (total > VERSION_SNAPSHOT_TOTAL_BYTES) drop.add(row.id)
     }
+    for (const id of drop) rmSync(join(root, id + '.json'), { force: true })
   } catch {}
 }
 
@@ -2404,12 +2419,30 @@ function pruneVersionSnapshots() {
  */
 function createVersionSnapshot(ctxRef, note = '') {
   const profileDir = profileDirOf(ctxRef.ctx)
+  const rootDir = aupdateHome()
+  // 配置整份存：见上面 cordisPatchPath 的说明（按条目匹配覆盖率太低）。
+  let patchText = ''
+  try {
+    patchText = readFileSync(cordisPatchPath(profileDir), 'utf8')
+  } catch {}
   const packages = []
+  const dataFiles = []
+  let dataTotal = 0
   for (const row of dependencyFacts(profileDir)) {
     if (row.present !== true) continue
     const version = typeof row.version === 'string' ? row.version.trim() : ''
     if (parseVersion(version) === null) continue
-    packages.push({ name: row.name, version })
+    const item = { name: row.name, version }
+    const found = dataFilesOf(rootDir, row.name)
+    if (found.files.length > 0 && dataTotal < DATA_MAX_SNAPSHOT) {
+      item.dataCount = found.files.length
+      for (const file of found.files) {
+        if (dataTotal + file.bytes > DATA_MAX_SNAPSHOT) break
+        dataFiles.push({ pkg: row.name, path: file.path, bytes: file.bytes, data: file.data })
+        dataTotal += file.bytes
+      }
+    }
+    packages.push(item)
   }
   if (packages.length === 0) return { ok: false, reason: { code: 'snapshotEmpty' } }
   const id = new Date().toISOString().replace(/[:.]/gu, '-')
@@ -2422,14 +2455,112 @@ function createVersionSnapshot(ctxRef, note = '') {
       dsh: dshVersion() ?? '',
       note: String(note ?? '').slice(0, 120),
       packages,
+      // 整份 patch 原文；没有这个文件就是空串（换机器时很常见）。
+      cordisPatch: patchText,
+      data: dataFiles,
     }, null, 2) + '\n', 'utf8')
   } catch (error) {
     writeLog('snapshotSaveFailed', [oneLine(error?.message ?? error, 160)])
     return { ok: false, reason: { code: 'snapshotFailed' } }
   }
   pruneVersionSnapshots()
-  writeLog('versionSnapshot', [id, packages.length])
-  return { ok: true, id, count: packages.length }
+  const configBytes = Buffer.byteLength(patchText)
+  writeLog('versionSnapshot', [id, packages.length, configBytes, dataFiles.length])
+  return { ok: true, id, count: packages.length, configBytes, data: dataFiles.length }
+}
+
+/**
+ * ── 插件配置与数据：从 cordis.patch.yml 与 ~/.dsh 里取 ──────────────────
+ *
+ * 插件配置只有一处真源：profile 根目录的 cordis.patch.yml。
+ *
+ * 一开始想按条目 id 切分、只备份「这个插件自己的那一条」，实测行不通：
+ * 24 个依赖里只有 5 个能按包名对上 patch 条目——很多插件的条目 id 与包名
+ * 不同（dsh-windows-mcp 对应 windows-mcp-bridge），还有些插件根本没有 patch
+ * 条目（配置存在 ~/.dsh/<plugin>.settings.json 里）。
+ *
+ * 整个文件才几十 KB，所以改成**整份原文存取**：完整、简单、没有匹配误差。
+ * 恢复时整份写回——这也符合「恢复到这张快照那一刻」的语义。
+ */
+function cordisPatchPath(profileDir) {
+  return join(profileDir, 'cordis.patch.yml')
+}
+
+// 数据文件：只收小体积的文本/配置类文件。二进制大文件（数据库、缓存）不收，
+// 否则一张快照能到几百 MB，备份本身就变成负担。
+const DATA_EXTS = new Set(['.json', '.jsonl', '.yaml', '.yml', '.ini', '.conf', '.cfg', '.txt'])
+const DATA_MAX_FILE = 256 * 1024
+const DATA_MAX_PLUGIN = 2 * 1024 * 1024
+const DATA_MAX_SNAPSHOT = 16 * 1024 * 1024
+
+/** 包名归一成几个可匹配的短名：dsh-open-market → open-market / openmarket / market。 */
+function dataNameKeys(pkgName) {
+  const short = String(pkgName).split('/').pop().toLowerCase()
+  const keys = new Set([short])
+  const stripped = short.replace(/^dsh[-_]?/u, '')
+  if (stripped !== '') keys.add(stripped)
+  const trimmed = stripped.replace(/[-_](plugin|dsh)$/u, '')
+  if (trimmed !== '') keys.add(trimmed)
+  return [...keys].filter((key) => key.length >= 3)
+}
+
+/**
+ * 找一个插件可能的数据文件。
+ *
+ * 没有统一规范：dsh-windows-mcp 的数据叫 dsh-windows-mcp.settings.json，
+ * @linxin666/dsh-pet 的却叫 pet.json。所以按包名归一出的短名去匹配顶层条目名，
+ * 并且只收小体积的配置类文件、跳过日志——宁可少收，不能把无关文件装进快照。
+ */
+function dataFilesOf(rootDir, pkgName) {
+  const keys = dataNameKeys(pkgName)
+  if (keys.length === 0) return { files: [], skipped: 0 }
+  const files = []
+  let skipped = 0
+  let total = 0
+  let entries = []
+  try {
+    entries = readdirSync(rootDir, { withFileTypes: true })
+  } catch {
+    return { files, skipped }
+  }
+  for (const entry of entries) {
+    const name = String(entry.name).toLowerCase()
+    if (/[.]log$/u.test(name)) continue
+    if (!keys.some((key) => name === key || name.startsWith(key + '.') || name.startsWith(key + '-') || name.startsWith(key + '_'))) continue
+    const full = join(rootDir, entry.name)
+    if (entry.isDirectory()) {
+      // 目录只下钻一层，且只收配置类文件：深度再大就是在翻人家的缓存了。
+      let children = []
+      try {
+        children = readdirSync(full, { withFileTypes: true })
+      } catch {
+        continue
+      }
+      for (const child of children) {
+        if (!child.isFile()) continue
+        const ext = child.name.slice(child.name.lastIndexOf('.')).toLowerCase()
+        if (!DATA_EXTS.has(ext)) continue
+        const file = join(full, child.name)
+        try {
+          const info = statSync(file)
+          if (info.size > DATA_MAX_FILE || total + info.size > DATA_MAX_PLUGIN) { skipped += 1; continue }
+          files.push({ path: entry.name + '/' + child.name, data: readFileSync(file).toString('base64'), bytes: info.size })
+          total += info.size
+        } catch { skipped += 1 }
+      }
+      continue
+    }
+    if (!entry.isFile()) continue
+    const ext = entry.name.slice(entry.name.lastIndexOf('.')).toLowerCase()
+    if (!DATA_EXTS.has(ext)) continue
+    try {
+      const info = statSync(full)
+      if (info.size > DATA_MAX_FILE || total + info.size > DATA_MAX_PLUGIN) { skipped += 1; continue }
+      files.push({ path: entry.name, data: readFileSync(full).toString('base64'), bytes: info.size })
+      total += info.size
+    } catch { skipped += 1 }
+  }
+  return { files, skipped }
 }
 
 function readVersionSnapshot(id) {
@@ -2447,7 +2578,8 @@ function readVersionSnapshot(id) {
  * 全部重装一遍。自身排最后：换掉自身之后这一轮剩下的代码就来自旧模块了。
  * 整段过程持 profile 锁，与定时轮次、切版本、卸载互斥。
  */
-async function restoreVersionSnapshot(ctxRef, id) {
+async function restoreVersionSnapshot(ctxRef, id, options = {}) {
+  const body = options !== null && typeof options === 'object' ? options : {}
   const snapshot = readVersionSnapshot(id)
   if (snapshot === null) return { ok: false, reason: { code: 'snapshotMissing', args: [String(id ?? '')] } }
   const settings = settingsOf(ctxRef.config)
@@ -2465,16 +2597,56 @@ async function restoreVersionSnapshot(ctxRef, id) {
     if (current === version) continue
     plan.push({ name, version, from: typeof current === 'string' ? current : '' })
   }
-  if (plan.length === 0) {
+  const patchText = typeof snapshot.cordisPatch === 'string' ? snapshot.cordisPatch : ''
+  const dataFiles = Array.isArray(snapshot.data) ? snapshot.data : []
+  const restoreConfig = body?.restoreConfig !== false
+  const restoreData = body?.restoreData !== false
+  if (plan.length === 0 && !(restoreConfig && patchText !== '') && !(restoreData && dataFiles.length > 0)) {
     writeLog('snapshotRestoreNoop', [String(id ?? '')])
-    return { ok: true, id, changed: 0, failed: 0, reload: 'skipped' }
+    // 形状要和正常返回一致：调用方按固定字段读数，缺字段会读成 undefined。
+    return { ok: true, id, changed: 0, applied: 0, failed: 0, configBytes: 0, data: 0, reload: 'skipped' }
   }
   const lock = takeProfileLock(profileDir, new Date())
   if (!lock.ok) return { ok: false, reason: lock.reason }
   try {
     // 恢复前也留一份现场：恢复本身也是一次批量改动，出问题要能退。
+    // snapshotProfile 会连 cordis.patch.yml 一起拷贝，所以配置也有得退。
     const snapshotBefore = snapshotProfile(profileDir, new Date())
     if (snapshotBefore !== null) writeLog('snapshotTaken', [snapshotBefore.dir, snapshotBefore.files])
+    // ── 配置：整份写回 cordis.patch.yml ─────────────────────
+    let configBytes = 0
+    if (restoreConfig && patchText !== '') {
+      try {
+        const patchFile = cordisPatchPath(profileDir)
+        const before = existsSync(patchFile) ? readFileSync(patchFile, 'utf8') : ''
+        if (before !== patchText) {
+          writeFileSync(patchFile, patchText, 'utf8')
+          configBytes = Buffer.byteLength(patchText)
+          writeLog('configRestored', [String(id ?? ''), configBytes])
+        }
+      } catch (error) {
+        writeLog('configRestoreFailed', [String(id ?? ''), oneLine(error?.message ?? error, 200)])
+      }
+    }
+    // ── 数据：把快照里的文件写回去 ──────────────────────────
+    let dataRestored = 0
+    if (restoreData && dataFiles.length > 0) {
+      const rootDir = aupdateHome()
+      for (const file of dataFiles) {
+        const rel = typeof file?.path === 'string' ? file.path : ''
+        // 只允许相对路径，且不许跳出 ~/.dsh：快照文件也可能被手改过。
+        if (rel === '' || rel.startsWith('/') || rel.includes('..') || /^[A-Za-z]:/u.test(rel)) continue
+        try {
+          const target = join(rootDir, rel)
+          mkdirSync(dirname(target), { recursive: true })
+          writeFileSync(target, Buffer.from(String(file.data ?? ''), 'base64'))
+          dataRestored += 1
+        } catch (error) {
+          writeLog('dataRestoreFailed', [rel, oneLine(error?.message ?? error, 160)])
+        }
+      }
+      if (dataRestored > 0) writeLog('dataRestored', [String(id ?? ''), dataRestored])
+    }
     const results = []
     const selfLast = plan.slice().sort((a, b) => (a.name === name ? 1 : b.name === name ? -1 : 0))
     for (const item of selfLast) {
@@ -2503,8 +2675,18 @@ async function restoreVersionSnapshot(ctxRef, id) {
     const failed = results.length - okCount
     let reload = { status: 'skipped', reason: { code: 'reloadOff' } }
     if (okCount > 0 && settings.hotReload) reload = await hotApply(ctxRef.ctx, [])
-    writeLog('snapshotRestored', [String(id ?? ''), okCount, failed, reload?.status ?? 'none'])
-    return { ok: okCount > 0, id, changed: plan.length, applied: okCount, failed, reload: reload?.status ?? 'off', results }
+    writeLog('snapshotRestored', [String(id ?? ''), okCount, failed, configBytes, dataRestored, reload?.status ?? 'none'])
+    return {
+      ok: okCount > 0 || configBytes > 0 || dataRestored > 0 || plan.length === 0,
+      id,
+      changed: plan.length,
+      applied: okCount,
+      failed,
+      configBytes,
+      data: dataRestored,
+      reload: reload?.status ?? 'off',
+      results,
+    }
   } finally {
     releaseProfileLock(lock)
   }
@@ -3039,8 +3221,22 @@ const SNAPSHOT_FILES = ['package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml',
 /** 留最近几份。一份约 100KB，三份足够覆盖「刚才那次装坏了」。 */
 const SNAPSHOT_KEEP = 3
 
+/**
+ * aupdate 的「家目录」：正常是 ~/.dsh（设置文件所在那一层）。
+ *
+ * 所有备份/快照目录都从它派生，测试用 AUPDATE_HOME 指到临时目录，
+ * 这样一次设置就能隔离全部四类落盘（manifest 快照、按包备份、版本快照、日志）。
+ */
+function aupdateHome() {
+  const override = process.env.AUPDATE_HOME
+  if (typeof override === 'string' && override !== '') return override
+  return dirname(settingsPath())
+}
+
 function snapshotRoot() {
-  return join(dirname(settingsPath()), 'aupdate-snapshots')
+  const override = process.env.AUPDATE_SNAPSHOT_ROOT
+  if (typeof override === 'string' && override !== '') return override
+  return join(aupdateHome(), 'aupdate-snapshots')
 }
 
 /**
@@ -4375,7 +4571,7 @@ function registerRoutes(scope, ctxRef) {
             return
           }
           try {
-            const outcome = await restoreVersionSnapshot(ctxRef, id)
+            const outcome = await restoreVersionSnapshot(ctxRef, id, body)
             sendJson(res, outcome.ok ? 200 : 409, {
               ...outcome,
               reason: outcome.reason === undefined ? '' : renderReason(outcome.reason, url.searchParams.get('lang')),
@@ -4513,7 +4709,7 @@ function registerRoutes(scope, ctxRef) {
   }
 }
 
-export { createVersionSnapshot, listVersionSnapshots, restoreVersionSnapshot, versionSnapshotFile, restoreManifests, splitAnswers, policyRejectionOf, installBatch, installOne, compareVersions, upgradeVerdict, pickRollbackTarget, readHistory, historyPath, distTagFor, cliRunner, dependencyList, installedVersion, registryTags, hotApply, runCycle, settingsOf, readOverrides, writeOverrides, takeProfileLock, releaseProfileLock, sessionAgeMinutes, activityReasons, settingsSnapshot, snapshotProfile, snapshotRoot, pruneSnapshots, nextDelayMinutes, readLogTail, logPath, pruneAll, pruneHistory, pruneLog, conflictsOf, conflictKey, applyConflictIgnore, healthOf, backupPackage, listBackups, pidAlive, looksLikeManager, toolNamesOf, pruneBackupsByAge, repositoryOf, extractVersionNotes, releaseNotesOf }
+export { createVersionSnapshot, listVersionSnapshots, restoreVersionSnapshot, versionSnapshotFile, dataNameKeys, dataFilesOf, aupdateHome, restoreManifests, splitAnswers, policyRejectionOf, installBatch, installOne, compareVersions, upgradeVerdict, pickRollbackTarget, readHistory, historyPath, distTagFor, cliRunner, dependencyList, installedVersion, registryTags, hotApply, runCycle, settingsOf, readOverrides, writeOverrides, takeProfileLock, releaseProfileLock, sessionAgeMinutes, activityReasons, settingsSnapshot, snapshotProfile, snapshotRoot, pruneSnapshots, nextDelayMinutes, readLogTail, logPath, pruneAll, pruneHistory, pruneLog, conflictsOf, conflictKey, applyConflictIgnore, healthOf, backupPackage, listBackups, pidAlive, looksLikeManager, toolNamesOf, pruneBackupsByAge, repositoryOf, extractVersionNotes, releaseNotesOf }
 
 export function apply(ctx, config) {
   const ctxRef = { ctx, config }

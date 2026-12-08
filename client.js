@@ -192,18 +192,21 @@ window.__ModuleLoader__.load({
         backupRestoreConfirm: '确认恢复？',
         backupRestoreDone: '已从备份恢复到 {v}',
         backupRestoreFail: '恢复失败',
-        snapshotTitle: '整包版本快照',
-        snapshotHint: '一键记下当前所有已装插件的版本，之后可以一键把那套版本组合装回去。换机器、批量试新版本之前先拍一张',
-        snapshotCreate: '备份当前版本',
+        snapshotTitle: '整包快照（版本 + 配置 + 数据）',
+        snapshotHint: '一键记下所有已装插件的版本、它们在 cordis.patch.yml 里的配置、以及 ~/.dsh 下的数据文件；之后可以一键恢复。换机器、批量试新版本之前先拍一张',
+        snapshotCreate: '备份当前的版本与配置',
         snapshotEmpty: '还没有快照',
-        snapshotOf: '{n} 个插件',
-        snapshotCreated: '已备份 {n} 个插件的版本',
+        snapshotOf: '{n} 个插件 · 配置 {c} · 数据 {d} 个文件',
+        snapshotCreated: '已备份 {n} 个插件（配置 {c}、数据 {d} 个文件）',
+        snapshotConfigYes: '已含 {k}KB',
+        snapshotConfigNo: '无配置',
         snapshotCreateFail: '备份失败',
-        snapshotRestore: '恢复到这套版本',
-        snapshotRestoreConfirm: '确认恢复？',
-        snapshotRestoreDone: '已恢复 {ok} 个，失败 {bad} 个',
-        snapshotRestoreNoop: '当前版本已与这份快照一致，没有需要装的',
+        snapshotRestore: '恢复到这套快照',
+        snapshotRestoreConfirm: '确认恢复？会覆盖版本、配置与数据',
+        snapshotRestoreDone: '版本恢复 {ok} 个（失败 {bad}），配置 {c} 条，数据 {d} 个文件',
+        snapshotRestoreNoop: '当前状态已与这份快照一致，没有需要恢复的',
         snapshotRestoreFail: '恢复失败',
+        snapshotLegacy: '旧快照：只有版本清单',
         backupNoCli: '找不到 dsh 命令行入口',
         healthTitle: '插件体检',
         healthHint: '检查已装插件的 DSH 兼容性、目录是否在盘上、历史加载状态',
@@ -467,18 +470,21 @@ window.__ModuleLoader__.load({
         backupRestoreConfirm: 'Restore?',
         backupRestoreDone: 'Restored {v} from backup',
         backupRestoreFail: 'Restore failed',
-        snapshotTitle: 'Version snapshot',
-        snapshotHint: 'Records the version of every installed plugin in one click, and can put that exact set back later. Take one before a batch upgrade or when moving machines',
-        snapshotCreate: 'Back up current versions',
+        snapshotTitle: 'Full snapshot (versions + config + data)',
+        snapshotHint: 'Records every installed plugin\'s version, its entry in cordis.patch.yml, and its data files under ~/.dsh in one click, and can put them back later. Take one before a batch upgrade or when moving machines',
+        snapshotCreate: 'Back up versions and config',
         snapshotEmpty: 'No snapshots yet',
-        snapshotOf: '{n} plugins',
-        snapshotCreated: 'Recorded {n} plugin versions',
+        snapshotOf: '{n} plugins · config {c} · {d} data files',
+        snapshotCreated: 'Recorded {n} plugins (config {c}, {d} data files)',
+        snapshotConfigYes: '{k}KB included',
+        snapshotConfigNo: 'none',
         snapshotCreateFail: 'Backup failed',
-        snapshotRestore: 'Restore this set',
-        snapshotRestoreConfirm: 'Restore?',
-        snapshotRestoreDone: 'Restored {ok}, failed {bad}',
+        snapshotRestore: 'Restore this snapshot',
+        snapshotRestoreConfirm: 'Restore? This overwrites versions, config and data',
+        snapshotRestoreDone: 'Versions {ok} (failed {bad}), {c} config entries, {d} data files',
         snapshotRestoreNoop: 'Everything already matches this snapshot',
         snapshotRestoreFail: 'Restore failed',
+        snapshotLegacy: 'Older snapshot: versions only',
         backupNoCli: 'dsh CLI entry not found',
         healthTitle: 'Plugin health',
         healthHint: 'Checks DSH compatibility, whether the directory is on disk, and past load failures',
@@ -2217,7 +2223,12 @@ window.__ModuleLoader__.load({
           })
           const payload = await response.json().catch(() => null)
           setHint(response.ok
-            ? T.snapshotCreated.replace('{n}', String(payload?.count ?? 0))
+            ? T.snapshotCreated
+                .replace('{n}', String(payload?.count ?? 0))
+                .replace('{c}', (payload?.configBytes ?? 0) > 0
+                  ? T.snapshotConfigYes.replace('{k}', String(Math.max(1, Math.round(payload.configBytes / 1024))))
+                  : T.snapshotConfigNo)
+                .replace('{d}', String(payload?.data ?? 0))
             : T.snapshotCreateFail + (payload?.reason?.code === 'snapshotEmpty' ? ' · ' + T.snapshotEmpty : ''))
           if (typeof props.onReload === 'function') await props.onReload()
         } catch {
@@ -2247,7 +2258,11 @@ window.__ModuleLoader__.load({
           } else {
             setHint(T.snapshotRestoreDone
               .replace('{ok}', String(payload?.applied ?? 0))
-              .replace('{bad}', String(payload?.failed ?? 0)))
+              .replace('{bad}', String(payload?.failed ?? 0))
+              .replace('{c}', (payload?.configBytes ?? 0) > 0
+                ? T.snapshotConfigYes.replace('{k}', String(Math.max(1, Math.round(payload.configBytes / 1024))))
+                : T.snapshotConfigNo)
+              .replace('{d}', String(payload?.data ?? 0)))
           }
           if (typeof props.onReload === 'function') await props.onReload()
         } catch {
@@ -2274,7 +2289,17 @@ window.__ModuleLoader__.load({
               rows.map((row) => h('div', { key: row.id, className: S.row },
                 h('div', { className: S.pkgName, style: { flex: '1 1 auto', minWidth: 0 } },
                   h('span', { title: row.id }, String(row.at ?? '').replace('T', ' ').slice(0, 16)),
-                  h('span', { className: S.hint, style: { marginLeft: '6px' } }, T.snapshotOf.replace('{n}', String(row.count ?? 0))),
+                  h('span', { className: S.hint, style: { marginLeft: '6px' } },
+                    T.snapshotOf
+                      .replace('{n}', String(row.count ?? 0))
+                      .replace('{c}', (row.configBytes ?? 0) > 0
+                        ? T.snapshotConfigYes.replace('{k}', String(Math.max(1, Math.round(row.configBytes / 1024))))
+                        : T.snapshotConfigNo)
+                      .replace('{d}', String(row.data ?? 0))),
+                  // 0.9.20 拍的老快照只有版本清单，明确标出来，别让人以为配置也在里面。
+                  (row.configBytes ?? 0) === 0 && (row.data ?? 0) === 0
+                    ? h('span', { className: S.dim, style: { marginLeft: '6px' } }, T.snapshotLegacy)
+                    : null,
                 ),
                 h('div', { className: S.vact },
                   h('button', {
