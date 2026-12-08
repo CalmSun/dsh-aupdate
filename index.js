@@ -197,6 +197,10 @@ function makeLogTemplates(lang) {
     install: (name, target, ok, detail) => (zh
       ? `安装 ${name}@${target} → ${ok ? '成功' : '失败：' + (detail || '')}`
       : `Installed ${name}@${target} → ${ok ? 'ok' : 'failed: ' + (detail || '')}`),
+    // 策略拒绝单独一类：它不是失败，是「还没到时候」。
+    installTooNew: (name, target, readyAt) => (zh
+      ? `安装 ${name}@${target} → 暂缓：这一版发布还不到 pnpm 的最小发布年龄${readyAt ? '，' + readyAt.slice(0, 16).replace('T', ' ') + ' UTC 之后可以装' : ''}`
+      : `Installed ${name}@${target} → deferred: newer than pnpm's minimum release age${readyAt ? '; installable after ' + readyAt.slice(0, 16).replace('T', ' ') + ' UTC' : ''}`),
     hotApply: (state, reason) => (zh
       ? `就地生效 → ${status(state)}${reason ? '：' + reason : ''}`
       : `Hot apply → ${status(state)}${reason ? ': ' + reason : ''}`),
@@ -341,6 +345,9 @@ function makeReasonTemplates(lang) {
     noTag: (tag) => (zh ? `没有 ${tag} 标签` : `No ${tag} tag`),
     noInstalled: () => (zh ? '读不到已装版本' : 'Installed version unreadable'),
     suppressed: (stamp) => (zh ? `上次安装失败，${stamp} UTC 前不再重试` : `Install failed before; not retried until ${stamp} UTC`),
+    tooNew: (stamp) => (zh
+      ? `这一版发布得还太新（pnpm 的最小发布年龄策略），${stamp} UTC 之后可以装`
+      : `Published too recently for pnpm's minimum release age; installable after ${stamp} UTC`),
     lookupFailed: (msg) => (zh ? `查不到：${msg}` : `Lookup failed: ${msg}`),
     compatBlocked: (version, range, dsh) => (zh
       ? `${version} 要求 DSH ${range}，当前宿主是 ${dsh}，没装`
@@ -1190,10 +1197,45 @@ function clearBadVersion(pkgName, version) {
   saveFailures(rows.filter((row) => row.key !== key))
 }
 
-function noteFailure(pkgName, version) {
+/**
+ * pnpm 的供应链策略拒绝：这个版本发布得还不够久。
+ *
+ * 这是可预期的时间问题，不是安装失败——pnpm 的 minimumReleaseAge 会拒绝任何
+ * 「发布不满 N 小时」的版本，而它在几小时后自然就满足了。以前把它当普通失败
+ * 记进抑制表，等于用一个错误的理由把这个版本按住 4 小时，而且日志里只说
+ * 「失败」，看的人不知道等一等就会好。
+ *
+ * pnpm 的原文形如：
+ *   pkg@1.2.3 was published at 2026-12-08T06:13:56.000Z,
+ *   within the minimumReleaseAge cutoff (2026-12-07T06:24:35.776Z)
+ * 从这两行里能直接读出「发布时刻」和「门槛时刻」——门槛就是可以装的最早时间。
+ */
+function policyRejectionOf(output) {
+  const text = String(output ?? '')
+  if (!/minimumReleaseAge/iu.test(text)) return null
+  const published = /was published at ([0-9T:.\-]+Z)/iu.exec(text)
+  const cutoff = /minimumReleaseAge cutoff \(([0-9T:.\-]+Z)\)/iu.exec(text)
+  const publishedAt = published === null ? null : Date.parse(published[1])
+  const readyAt = cutoff === null ? null : Date.parse(cutoff[1])
+  return {
+    // 门槛时刻就是这个版本「够老」的那一刻，之后重试就能装上。
+    readyAt: Number.isFinite(readyAt) ? new Date(readyAt).toISOString() : null,
+    publishedAt: Number.isFinite(publishedAt) ? new Date(publishedAt).toISOString() : null,
+  }
+}
+
+/**
+ * 记一次「这个版本现在装不上」。
+ *
+ * until 是明确的到期时刻（ISO）：策略拒绝这种「还没到时候」的情况用它，
+ * 到期时间由 pnpm 的门槛时刻决定，而不是 simple 地加一个抑制时长。
+ */
+function noteFailure(pkgName, version, until = '') {
   const key = pkgName + '@' + version
   const rows = readFailures().filter((row) => row.key !== key)
-  rows.unshift({ key, at: new Date().toISOString() })
+  const row = { key, at: new Date().toISOString() }
+  if (typeof until === 'string' && until !== '') row.until = until
+  rows.unshift(row)
   saveFailures(rows)
 }
 
@@ -1210,6 +1252,10 @@ function suppressedUntil(pkgName, version, settings, now) {
   const key = pkgName + '@' + version
   const row = readFailures().find((item) => item.key === key)
   if (row === undefined) return null
+  // 有明确的到期时刻就用它：策略拒绝的到期时间由 pnpm 的门槛决定，
+  // 拿「失败时刻 + 抑制时长」去估会算错。
+  const fixed = Date.parse(String(row.until ?? ''))
+  if (Number.isFinite(fixed)) return fixed > now.getTime() ? new Date(fixed) : null
   const at = Date.parse(String(row.at ?? ''))
   if (!Number.isFinite(at)) return null
   const until = at + settings.suppressHours * 3600_000
@@ -2002,7 +2048,7 @@ async function installOne(runner, profileName, profileDir, pkgName, version, reg
         ),
       }
     }
-    return { name: pkgName, version, ok: false, detail: oneLine(tail, 600) }
+    return { name: pkgName, version, ok: false, policy: policyRejectionOf(result.output), detail: oneLine(tail, 600) }
   }
   // 命令返回 0 不等于装上了：pnpm 可能只是「已是最新」什么也没做。
   // 回读磁盘上的真实版本，才能说这一条到底成没成。
@@ -2106,7 +2152,7 @@ async function installBatch(runner, profileName, profileDir, batch, registry = '
     const onDisk = installedVersion(profileDir, item.name, null)
     const from = before.get(item.name) ?? null
     if (onDisk === item.version) {
-      outcomes.push({ name: item.name, version: item.version, ok: true, detail: oneLine(tail, 600) })
+      outcomes.push({ name: item.name, version: item.version, ok: true, detail: oneLine(item.name + '：' + tail, 600) })
       continue
     }
     if (from !== null && onDisk === null) {
@@ -2128,11 +2174,16 @@ async function installBatch(runner, profileName, profileDir, batch, registry = '
       })
       continue
     }
+    // 这一包为什么没装上：如果整批的输出里是「发布太新」，那是策略拒绝，
+    // 不是安装故障——交给调用方按「暂缓」处理，别记进抑制表。
     outcomes.push({
       name: item.name,
       version: item.version,
       ok: false,
-      detail: oneLine('合并安装后磁盘上是 ' + (onDisk ?? '读不到') + '；' + tail, 600),
+      policy: policyRejectionOf(result.output),
+      // detail 标出是哪一个包：合并安装时整批共用一段 pnpm 输出，
+      // 不标归属的话两条失败记录的正文会一模一样，看不出是哪个包的问题。
+      detail: oneLine(item.name + '：合并安装后磁盘上是 ' + (onDisk ?? '读不到') + '；' + tail, 600),
     })
   }
   invalidateScanCache()
@@ -2531,6 +2582,26 @@ let scanCache = { at: 0, profileDir: '', value: null }
 
 function invalidateScanCache() {
   scanCache = { at: 0, profileDir: '', value: null }
+}
+
+/**
+ * 把检查阶段的逐包结论分成「这一轮要装」与「这一轮不动」两堆。
+ *
+ * 判据必须是「有没有 why」，不是「有没有 target」。兼容性拦下与抑制窗口内
+ * 这两类都带着 target——下游界面要拿它显示「当前 → 目标」那一对，所以不能
+ * 靠 target 缺失去识别它们。按 target 分会把这两类塞进安装队列，
+ * 结果是兼容性预检和失败抑制同时失效：装不上的版本照样去装，
+ * 而且每轮都重试（实测 12-08 06:24 三轮内试了三次同一个版本）。
+ */
+function splitAnswers(answers) {
+  const updates = []
+  const skipped = []
+  for (const answer of Array.isArray(answers) ? answers : []) {
+    if (answer === null || typeof answer !== 'object') continue
+    if (answer.why !== undefined) skipped.push(answer)
+    else updates.push(answer)
+  }
+  return { updates, skipped }
 }
 
 function scanOf(profileDir, settings, now = Date.now()) {
@@ -3268,11 +3339,9 @@ async function runCycle(mode, ctxRef, options = {}) {
           return { name: dep.name, current, why: { code: 'lookupFailed', args: [oneLine(error?.message ?? error, 120)] } }
         }
       }))
-      for (const answer of answers) {
-        if (answer === null) continue
-        if (typeof answer.target === 'string') report.updates.push(answer)
-        else report.skipped.push(answer)
-      }
+      const split = splitAnswers(answers)
+      report.updates.push(...split.updates)
+      report.skipped.push(...split.skipped)
     }
     report.lagged = lagged
     report.blocked = blocked
@@ -3405,6 +3474,7 @@ async function applyUpdates(ctxRef, report, settings, runner, profileDir, profil
         for (const outcome of batchOutcomes) {
           const update = ordered.find((item) => item.name === outcome.name)
           if (update === undefined) continue
+          const policy = outcome.policy ?? null
           report.installed.push(outcome)
           writeLog('install', [update.name, update.target, outcome.ok === true, outcome.detail ?? ''])
           if (outcome.ok) {
@@ -3431,6 +3501,16 @@ async function applyUpdates(ctxRef, report, settings, runner, profileDir, profil
               report.status = 'failed'
               report.reason = { code: 'vanishedBroken', args: [update.name] }
             }
+          } else if (policy !== null) {
+            // 包太新：不是故障。记下门槛时刻，到点之前不再重试。
+            writeLog('installTooNew', [update.name, update.target, policy.readyAt ?? ''])
+            noteFailure(update.name, update.target, policy.readyAt ?? '')
+            report.skipped.push({
+              name: update.name,
+              current: update.current,
+              target: update.target,
+              why: { code: 'tooNew', args: [String(policy.readyAt ?? '').slice(0, 16).replace('T', ' ')] },
+            })
           } else {
             noteFailure(update.name, update.target)
           }
@@ -3487,6 +3567,17 @@ async function applyUpdates(ctxRef, report, settings, runner, profileDir, profil
         // 目录被别的进程占着：这一轮跳过，不记失败（记了会白白抑制一整个版本）。
         writeLog('skippedBusy', [update.name])
         report.skipped.push({ name: update.name, current: update.current, target: update.target, why: { code: 'skippedBusy', args: [1] } })
+      } else if (outcome.policy !== undefined && outcome.policy !== null) {
+        // 包太新：不是故障，是「还没到时候」。记下 pnpm 给的门槛时刻，
+        // 到点之前不再重试——但不能按「失败 + 抑制时长」记，那会把时间算错。
+        writeLog('installTooNew', [update.name, update.target, outcome.policy.readyAt ?? ''])
+        noteFailure(update.name, update.target, outcome.policy.readyAt ?? '')
+        report.skipped.push({
+          name: update.name,
+          current: update.current,
+          target: update.target,
+          why: { code: 'tooNew', args: [String(outcome.policy.readyAt ?? '').slice(0, 16).replace('T', ' ')] },
+        })
       } else {
         // 记下失败，下一轮跳过这个版本，而不是每轮都撞一次同样的墙。
         noteFailure(update.name, update.target)
@@ -4170,7 +4261,7 @@ function registerRoutes(scope, ctxRef) {
   }
 }
 
-export { installBatch, installOne, compareVersions, upgradeVerdict, pickRollbackTarget, readHistory, historyPath, distTagFor, cliRunner, dependencyList, installedVersion, registryTags, hotApply, runCycle, settingsOf, readOverrides, writeOverrides, takeProfileLock, releaseProfileLock, sessionAgeMinutes, activityReasons, settingsSnapshot, snapshotProfile, snapshotRoot, pruneSnapshots, nextDelayMinutes, readLogTail, logPath, pruneAll, pruneHistory, pruneLog, conflictsOf, conflictKey, applyConflictIgnore, healthOf, backupPackage, listBackups, pidAlive, looksLikeManager, toolNamesOf, pruneBackupsByAge, repositoryOf, extractVersionNotes, releaseNotesOf }
+export { splitAnswers, policyRejectionOf, installBatch, installOne, compareVersions, upgradeVerdict, pickRollbackTarget, readHistory, historyPath, distTagFor, cliRunner, dependencyList, installedVersion, registryTags, hotApply, runCycle, settingsOf, readOverrides, writeOverrides, takeProfileLock, releaseProfileLock, sessionAgeMinutes, activityReasons, settingsSnapshot, snapshotProfile, snapshotRoot, pruneSnapshots, nextDelayMinutes, readLogTail, logPath, pruneAll, pruneHistory, pruneLog, conflictsOf, conflictKey, applyConflictIgnore, healthOf, backupPackage, listBackups, pidAlive, looksLikeManager, toolNamesOf, pruneBackupsByAge, repositoryOf, extractVersionNotes, releaseNotesOf }
 
 export function apply(ctx, config) {
   const ctxRef = { ctx, config }
