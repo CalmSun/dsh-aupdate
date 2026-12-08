@@ -2644,6 +2644,78 @@ function importVersionSnapshot(raw) {
   return { ok: true, id, count: packages.length, configBytes: Buffer.byteLength(patchText), data: data.length }
 }
 
+/** 导出的文件放这里：<备份目录>/aupdate-exports/。 */
+function exportsRoot() {
+  return join(aupdateHome(), 'aupdate-exports')
+}
+
+/**
+ * 把一张快照导出到磁盘（不是浏览器下载）。
+ *
+ * 浏览器只能存到它自己的下载目录，网页没法指定文件夹——所以「导出到指定目录」
+ * 必须由服务端来写。目标目录就是备份目录下的 aupdate-exports/，
+ * 用户在设置里改了备份目录，导出的文件也跟着去那里。
+ */
+function exportVersionSnapshot(id) {
+  const snapshot = readVersionSnapshot(id)
+  if (snapshot === null) return { ok: false, reason: { code: 'snapshotMissing', args: [String(id ?? '')] } }
+  const dir = exportsRoot()
+  const file = join(dir, 'dsh-aupdate-snapshot-' + String(id) + '.json')
+  try {
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(file, JSON.stringify(snapshot, null, 2) + '\n', 'utf8')
+  } catch (error) {
+    writeLog('snapshotExportFailed', [String(id ?? ''), oneLine(error?.message ?? error, 200)])
+    return { ok: false, reason: { code: 'exportWriteFailed', args: [oneLine(error?.message ?? error, 160)] } }
+  }
+  writeLog('snapshotExported', [String(id ?? ''), file])
+  return { ok: true, id, path: file, bytes: readFileSync(file).length }
+}
+
+/** 删掉一张快照。只删文件，不动已装插件。 */
+function deleteVersionSnapshot(id) {
+  const file = versionSnapshotFile(id)
+  if (file === null) return { ok: false, reason: { code: 'snapshotMissing', args: [String(id ?? '')] } }
+  if (!existsSync(file)) return { ok: false, reason: { code: 'snapshotMissing', args: [String(id ?? '')] } }
+  try {
+    rmSync(file, { force: true })
+  } catch (error) {
+    writeLog('snapshotDeleteFailed', [String(id ?? ''), oneLine(error?.message ?? error, 160)])
+    return { ok: false, reason: { code: 'deleteFailed', args: [oneLine(error?.message ?? error, 160)] } }
+  }
+  writeLog('snapshotDeleted', [String(id ?? '')])
+  return { ok: true, id }
+}
+
+/**
+ * 删掉某个包某个版本的备份目录。
+ *
+ * name/version 都来自界面，必须校验：name 得是合法 npm 名、version 得能解析，
+ * 否则拼出来的路径可能跳出备份根目录。
+ * 只删备份副本，不动 node_modules 里正在用的包。
+ */
+function deletePackageBackup(name, version) {
+  const pkg = typeof name === 'string' ? name.trim() : ''
+  const ver = typeof version === 'string' ? version.trim() : ''
+  if (pkg === '' || !NPM_NAME_RE.test(pkg)) return { ok: false, reason: { code: 'deleteBadName' } }
+  if (parseVersion(ver) === null) return { ok: false, reason: { code: 'deleteBadVersion' } }
+  const dir = backupPathFor(pkg, ver)
+  if (!existsSync(dir)) return { ok: false, reason: { code: 'backupMissing', args: [pkg, ver] } }
+  try {
+    rmSync(dir, { recursive: true, force: true })
+    // 包目录空了就一起删掉，别留空壳。
+    const pkgDir = join(backupRoot(), backupDirName(pkg))
+    try {
+      if (readdirSync(pkgDir).length === 0) rmSync(pkgDir, { recursive: true, force: true })
+    } catch {}
+  } catch (error) {
+    writeLog('backupDeleteFailed', [pkg, ver, oneLine(error?.message ?? error, 160)])
+    return { ok: false, reason: { code: 'deleteFailed', args: [oneLine(error?.message ?? error, 160)] } }
+  }
+  writeLog('backupDeleted', [pkg, ver])
+  return { ok: true, name: pkg, version: ver }
+}
+
 function readVersionSnapshot(id) {
   const file = versionSnapshotFile(id)
   if (file === null || !existsSync(file)) return null
@@ -4484,6 +4556,7 @@ function settingsSnapshot(config, ctxRef, lang) {
       backups: backupRoot(),
       versionSnapshots: versionSnapshotRoot(),
       snapshots: snapshotRoot(),
+      exports: exportsRoot(),
     },
     // 按包备份：界面要能列出「这个包还留过哪几份」，恢复按钮就从这里出。
     backups: scan.backups,
@@ -4703,6 +4776,39 @@ function registerRoutes(scope, ctxRef) {
             'dsh-aupdate-snapshot-' + listId + '.json')
           return
         }
+        if (suffix === '/snapshots/export-to') {
+          // 导出到磁盘（备份目录下的 aupdate-exports/），不是浏览器下载。
+          const body = await readBody(req)
+          const id = typeof body?.id === 'string' ? body.id : ''
+          const outcome = exportVersionSnapshot(id)
+          sendJson(res, outcome.ok ? 200 : 409, {
+            ...outcome,
+            reason: outcome.reason === undefined ? '' : renderReason(outcome.reason, url.searchParams.get('lang')),
+            exportsPath: exportsRoot(),
+          })
+          return
+        }
+        if (suffix === '/snapshots/delete') {
+          const body = await readBody(req)
+          const id = typeof body?.id === 'string' ? body.id : ''
+          const outcome = deleteVersionSnapshot(id)
+          sendJson(res, outcome.ok ? 200 : 409, {
+            ...outcome,
+            reason: outcome.reason === undefined ? '' : renderReason(outcome.reason, url.searchParams.get('lang')),
+            snapshots: listVersionSnapshots(),
+          })
+          return
+        }
+        if (suffix === '/backups/delete') {
+          const body = await readBody(req)
+          const outcome = deletePackageBackup(body?.name, body?.version)
+          if (outcome.ok === true) invalidateScanCache()
+          sendJson(res, outcome.ok ? 200 : 409, {
+            ...outcome,
+            reason: outcome.reason === undefined ? '' : renderReason(outcome.reason, url.searchParams.get('lang')),
+          })
+          return
+        }
         if (suffix === '/snapshots/import') {
           // 从文件导入：把别处导出的 JSON 收进来，之后在列表里点恢复。
           // 只落盘、不立即执行——「导入」不该顺手改动当前环境。
@@ -4867,7 +4973,7 @@ function registerRoutes(scope, ctxRef) {
   }
 }
 
-export { cleanBackupRoot, versionSnapshotRoot, backupRoot, importVersionSnapshot, createVersionSnapshot, listVersionSnapshots, restoreVersionSnapshot, versionSnapshotFile, dataNameKeys, dataFilesOf, aupdateHome, restoreManifests, splitAnswers, policyRejectionOf, installBatch, installOne, compareVersions, upgradeVerdict, pickRollbackTarget, readHistory, historyPath, distTagFor, cliRunner, dependencyList, installedVersion, registryTags, hotApply, runCycle, settingsOf, readOverrides, writeOverrides, takeProfileLock, releaseProfileLock, sessionAgeMinutes, activityReasons, settingsSnapshot, snapshotProfile, snapshotRoot, pruneSnapshots, nextDelayMinutes, readLogTail, logPath, pruneAll, pruneHistory, pruneLog, conflictsOf, conflictKey, applyConflictIgnore, healthOf, backupPackage, listBackups, pidAlive, looksLikeManager, toolNamesOf, pruneBackupsByAge, repositoryOf, extractVersionNotes, releaseNotesOf }
+export { cleanBackupRoot, versionSnapshotRoot, backupRoot, exportsRoot, exportVersionSnapshot, deleteVersionSnapshot, deletePackageBackup, importVersionSnapshot, createVersionSnapshot, listVersionSnapshots, restoreVersionSnapshot, versionSnapshotFile, dataNameKeys, dataFilesOf, aupdateHome, restoreManifests, splitAnswers, policyRejectionOf, installBatch, installOne, compareVersions, upgradeVerdict, pickRollbackTarget, readHistory, historyPath, distTagFor, cliRunner, dependencyList, installedVersion, registryTags, hotApply, runCycle, settingsOf, readOverrides, writeOverrides, takeProfileLock, releaseProfileLock, sessionAgeMinutes, activityReasons, settingsSnapshot, snapshotProfile, snapshotRoot, pruneSnapshots, nextDelayMinutes, readLogTail, logPath, pruneAll, pruneHistory, pruneLog, conflictsOf, conflictKey, applyConflictIgnore, healthOf, backupPackage, listBackups, pidAlive, looksLikeManager, toolNamesOf, pruneBackupsByAge, repositoryOf, extractVersionNotes, releaseNotesOf }
 
 export function apply(ctx, config) {
   const ctxRef = { ctx, config }

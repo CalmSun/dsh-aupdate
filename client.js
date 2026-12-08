@@ -207,7 +207,20 @@ window.__ModuleLoader__.load({
         snapshotRestoreNoop: '当前状态已与这份快照一致，没有需要恢复的',
         snapshotRestoreFail: '恢复失败',
         snapshotLegacy: '旧快照：只有版本清单',
-        snapshotExport: '导出',
+        deleteLabel: '删除',
+        snapshotExport: '导出到备份目录',
+        snapshotDownload: '下载',
+        snapshotExportHint: '把快照写成 json 存到备份目录下的 aupdate-exports/，网页无法指定浏览器的下载文件夹',
+        snapshotExported: '已导出到 {p}',
+        snapshotExportFail: '导出失败',
+        snapshotDeleted: '快照已删除',
+        snapshotDeleteFail: '删除失败',
+        snapshotDeleteConfirm: '确认删除？',
+        snapshotDeleteHint: '只删这张快照，不影响已装插件',
+        backupDeleted: '已删除备份 {v}',
+        backupDeleteFail: '删除失败',
+        backupDeleteConfirm: '确认删除？',
+        backupDeleteHint: '只删这份备份副本，不影响正在用的包',
         snapshotImport: '导入快照',
         snapshotPath: '保存位置：{p}',
         backupRootLabel: '备份目录',
@@ -493,7 +506,20 @@ window.__ModuleLoader__.load({
         snapshotRestoreNoop: 'Everything already matches this snapshot',
         snapshotRestoreFail: 'Restore failed',
         snapshotLegacy: 'Older snapshot: versions only',
-        snapshotExport: 'Export',
+        deleteLabel: 'Delete',
+        snapshotExport: 'Export to backup folder',
+        snapshotDownload: 'Download',
+        snapshotExportHint: 'Writes the snapshot as json under aupdate-exports/ in the backup folder; a web page cannot choose the browser download folder',
+        snapshotExported: 'Exported to {p}',
+        snapshotExportFail: 'Export failed',
+        snapshotDeleted: 'Snapshot deleted',
+        snapshotDeleteFail: 'Delete failed',
+        snapshotDeleteConfirm: 'Delete?',
+        snapshotDeleteHint: 'Deletes only this snapshot; installed plugins are untouched',
+        backupDeleted: 'Deleted backup {v}',
+        backupDeleteFail: 'Delete failed',
+        backupDeleteConfirm: 'Delete?',
+        backupDeleteHint: 'Deletes only this backup copy; the package in use is untouched',
         snapshotImport: 'Import snapshot',
         snapshotPath: 'Saved to: {p}',
         backupRootLabel: 'Backup directory',
@@ -916,7 +942,7 @@ window.__ModuleLoader__.load({
 .dsh-au-input:disabled,.dsh-au-select:disabled{opacity:.55}
 
 /* 按钮：次按钮是「带底色 + 描边」的胶囊，主按钮实心墨色——市场就是这么分的 */
-.dsh-au-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.dsh-au-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:4px 0 6px}
 .dsh-au-btn{display:inline-flex;align-items:center;justify-content:center;gap:4px;
   min-height:28px;padding:4px 12px;border-radius:999px;border:1px solid var(--au-line-2);
   background:color-mix(in srgb,var(--au-blue) 7%,var(--au-paper));color:var(--au-ink);
@@ -957,7 +983,15 @@ window.__ModuleLoader__.load({
 .dsh-au-vrow{display:flex;align-items:center;gap:8px;padding:4px 7px;border-radius:var(--au-radius-sm);min-width:0;transition:background .15s}
 .dsh-au-vrow:hover{background:var(--au-hover)}
 .dsh-au-vnum{flex:0 0 auto;min-width:92px;font-variant-numeric:tabular-nums;font-size:12.5px;font-weight:600;color:var(--au-ink)}
-.dsh-au-vact{flex:0 0 auto;margin-left:auto;display:flex;align-items:center;gap:6px}
+.dsh-au-vact{flex:0 0 auto;margin-left:auto;display:flex;align-items:center;gap:8px;flex-wrap:wrap;
+  row-gap:6px}
+/* 一个版本 = 恢复 + 删除两个按钮，成组排；组内间距比组间小，读起来才是一对 */
+.dsh-au-btngroup{display:inline-flex;align-items:center;gap:6px}
+.dsh-au-btn.dsh-au-danger{color:color-mix(in srgb,var(--au-err) 78%,var(--au-ink));
+  border-color:color-mix(in srgb,var(--au-err) 40%,var(--au-line-2));
+  background:color-mix(in srgb,var(--au-err) 7%,var(--au-paper))}
+.dsh-au-btn.dsh-au-danger:hover:not(:disabled){background:color-mix(in srgb,var(--au-err) 14%,var(--au-paper));
+  border-color:color-mix(in srgb,var(--au-err) 60%,var(--au-line-2))}
 .dsh-au-dim{color:var(--au-caption);font-size:11.5px}
 /* 更新说明折叠块：贴着版本行下方，缩进对齐版本号。 */
 .dsh-au-notes{margin:0 0 2px 8px;padding-left:8px;border-left:1px solid var(--au-line)}
@@ -1007,10 +1041,10 @@ window.__ModuleLoader__.load({
 .dsh-au-rule{height:1px;background:var(--au-line);margin:4px 0}
 /* ── 列表：行更紧、悬停底色；记录单行 ── */
 .dsh-au-plist{display:flex;flex-direction:column;max-height:340px;overflow:auto}
-.dsh-au-plist>.dsh-au-row{padding:6px 3px;border-radius:var(--au-radius-sm);transition:background .15s}
+.dsh-au-plist>.dsh-au-row{padding:8px 3px;border-radius:var(--au-radius-sm);transition:background .15s;align-items:center}
 .dsh-au-plist>.dsh-au-row:hover{background:var(--au-hover)}
-.dsh-au-rec{display:flex;flex-direction:column;max-height:200px;overflow:auto}
-.dsh-au-rec>.dsh-au-row{padding:6px 3px;border-radius:var(--au-radius-sm);transition:background .15s}
+.dsh-au-rec{display:flex;flex-direction:column;max-height:200px;overflow:auto;gap:2px}
+.dsh-au-rec>.dsh-au-row{padding:8px 3px;border-radius:var(--au-radius-sm);transition:background .15s;align-items:center}
 .dsh-au-rec>.dsh-au-row:hover{background:var(--au-hover)}
 
 .dsh-au-toast{--au-toast-accent:var(--au-blue,#2f6bff);position:fixed;right:16px;bottom:16px;z-index:2147483000;display:flex;flex-direction:column;gap:9px;box-sizing:border-box;width:340px;max-width:calc(100vw - 32px);padding:14px 16px;border-radius:16px;
@@ -1079,6 +1113,7 @@ window.__ModuleLoader__.load({
       actions: 'dsh-au-actions',
       btn: 'dsh-au-btn',
       btnPrimary: 'dsh-au-btn dsh-au-primary',
+      btnDanger: 'dsh-au-btn dsh-au-danger',
       status: 'dsh-au-status',
       err: 'dsh-au-err',
       meta: 'dsh-au-meta',
@@ -2195,6 +2230,32 @@ window.__ModuleLoader__.load({
         }
       }
 
+      // 删除一份按包备份：两次点击确认。只删备份副本，不动正在用的包。
+      const [deleting, setDeleting] = useState('')
+      const [confirmDelete, setConfirmDelete] = useState('')
+      const doDelete = async (name, version) => {
+        const key = name + '@' + version
+        if (deleting !== '') return
+        if (confirmDelete !== key) { setConfirmDelete(key); setHint(''); return }
+        setConfirmDelete('')
+        setDeleting(key)
+        setHint('')
+        try {
+          const response = await fetch(endpoint('backups/delete') + langQuery(), {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', accept: 'application/json' },
+            body: JSON.stringify({ name, version }),
+          })
+          const payload = await response.json().catch(() => null)
+          setHint(response.ok ? T.backupDeleted.replace('{v}', version) : T.backupDeleteFail + (payload?.reason ? ' · ' + payload.reason : ''))
+          if (typeof props.onReload === 'function') await props.onReload()
+        } catch {
+          setHint(T.backupDeleteFail)
+        } finally {
+          setDeleting('')
+        }
+      }
+
       // 按包分组：同一个包的几份备份排在一起，名字只出现一次。
       const groups = []
       const index = new Map()
@@ -2215,13 +2276,21 @@ window.__ModuleLoader__.load({
                   h('span', { className: S.hint, style: { marginLeft: '6px' } }, T.backupOf.replace('{n}', String(group.versions.length))),
                 ),
                 h('div', { className: S.vact },
-                  group.versions.map((version) => h('button', {
-                    key: version,
-                    type: 'button',
-                    className: confirming === group.name + '@' + version ? S.btnPrimary : S.btn,
-                    disabled: restoring !== '',
-                    onClick: () => void doRestore(group.name, version),
-                  }, restoring === group.name + '@' + version ? T.running : (confirming === group.name + '@' + version ? T.backupRestoreConfirm : version))),
+                  group.versions.map((version) => h('div', { key: version, className: 'dsh-au-btngroup' },
+                    h('button', {
+                      type: 'button',
+                      className: confirming === group.name + '@' + version ? S.btnPrimary : S.btn,
+                      disabled: restoring !== '' || deleting !== '',
+                      onClick: () => void doRestore(group.name, version),
+                    }, restoring === group.name + '@' + version ? T.running : (confirming === group.name + '@' + version ? T.backupRestoreConfirm : version)),
+                    h('button', {
+                      type: 'button',
+                      className: confirmDelete === group.name + '@' + version ? S.btnDanger : S.btn,
+                      disabled: restoring !== '' || deleting !== '',
+                      title: T.backupDeleteHint,
+                      onClick: () => void doDelete(group.name, version),
+                    }, deleting === group.name + '@' + version ? T.running : (confirmDelete === group.name + '@' + version ? T.backupDeleteConfirm : T.deleteLabel)),
+                  )),
                 ),
               )),
             ),
@@ -2240,7 +2309,54 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = useState('')
       const [confirming, setConfirming] = useState('')
       const [hint, setHint] = useState('')
+      const [confirmDelete, setConfirmDelete] = useState('')
       const rows = Array.isArray(props.state?.versionSnapshots) ? props.state.versionSnapshots : []
+
+      // 导出到磁盘：写进 <备份目录>/aupdate-exports/，然后把完整路径显示出来。
+      // 网页自身没法指定浏览器的下载文件夹，所以这一步必须由服务端写文件。
+      const exportTo = async (id) => {
+        if (busy !== '') return
+        setBusy('export:' + id)
+        setHint('')
+        try {
+          const response = await fetch(endpoint('snapshots/export-to') + langQuery(), {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', accept: 'application/json' },
+            body: JSON.stringify({ id }),
+          })
+          const payload = await response.json().catch(() => null)
+          setHint(response.ok
+            ? T.snapshotExported.replace('{p}', String(payload?.path ?? ''))
+            : T.snapshotExportFail + (payload?.reason ? ' · ' + payload.reason : ''))
+        } catch {
+          setHint(T.snapshotExportFail)
+        } finally {
+          setBusy('')
+        }
+      }
+
+      // 删除快照：两次点击确认。只删快照文件，不动已装插件。
+      const remove = async (id) => {
+        if (busy !== '') return
+        if (confirmDelete !== id) { setConfirmDelete(id); setHint(''); return }
+        setConfirmDelete('')
+        setBusy('delete:' + id)
+        setHint('')
+        try {
+          const response = await fetch(endpoint('snapshots/delete') + langQuery(), {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', accept: 'application/json' },
+            body: JSON.stringify({ id }),
+          })
+          const payload = await response.json().catch(() => null)
+          setHint(response.ok ? T.snapshotDeleted : T.snapshotDeleteFail + (payload?.reason ? ' · ' + payload.reason : ''))
+          if (typeof props.onReload === 'function') await props.onReload()
+        } catch {
+          setHint(T.snapshotDeleteFail)
+        } finally {
+          setBusy('')
+        }
+      }
 
       const create = async () => {
         if (busy !== '') return
@@ -2390,18 +2506,33 @@ window.__ModuleLoader__.load({
                     : null,
                 ),
                 h('div', { className: S.vact },
-                  // 导出走普通链接 + content-disposition：换设备时把它拷过去。
+                  // 「导出」把文件写到备份目录下的 aupdate-exports/（网页自身没法
+                  // 指定下载文件夹，所以由服务端落盘）；「下载」仍走浏览器下载。
+                  h('button', {
+                    type: 'button',
+                    className: S.btn,
+                    disabled: busy !== '',
+                    title: T.snapshotExportHint,
+                    onClick: () => void exportTo(row.id),
+                  }, busy === 'export:' + row.id ? T.running : T.snapshotExport),
                   h('a', {
                     className: S.btn,
                     href: endpoint('snapshots/export') + '?id=' + encodeURIComponent(row.id),
                     download: 'dsh-aupdate-snapshot-' + row.id + '.json',
-                  }, T.snapshotExport),
+                  }, T.snapshotDownload),
                   h('button', {
                     type: 'button',
                     className: confirming === row.id ? S.btnPrimary : S.btn,
                     disabled: busy !== '',
                     onClick: () => void restore(row.id),
                   }, busy === row.id ? T.running : (confirming === row.id ? T.snapshotRestoreConfirm : T.snapshotRestore)),
+                  h('button', {
+                    type: 'button',
+                    className: confirmDelete === row.id ? S.btnDanger : S.btn,
+                    disabled: busy !== '',
+                    title: T.snapshotDeleteHint,
+                    onClick: () => void remove(row.id),
+                  }, busy === 'delete:' + row.id ? T.running : (confirmDelete === row.id ? T.snapshotDeleteConfirm : T.deleteLabel)),
                 ),
               )),
             ),
