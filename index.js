@@ -2898,6 +2898,42 @@ function snapshotProfile(profileDir, now) {
   }
 }
 
+/**
+ * 安装失败后把被 pnpm 改写过的 manifest 还原回去。
+ *
+ * pnpm 的流水线是「先写到 package.json 与 pnpm-lock.yaml，再做供应链策略校验」。
+ * 策略一旦拒绝，进程退出码是 1，可**磁盘上已经被改脏了**：依赖被钉到新版本、
+ * 锁文件里多了一条不过策略的条目。之后这个 profile 的任何 pnpm 操作——
+ * 包括装别的插件——都会在锁文件校验那一步失败。
+ *
+ * 实测 12-08：dsh-mobile-plugin@0.5.170 被策略拒绝后，profile 的 package.json
+ * 钉着 0.5.170、锁文件里也有它，连装 dsh-aupdate 自己都装不进去。
+ *
+ * 只还原这两份，不动 pnpm-workspace.yaml：那个文件里可能有宿主机刚追加的
+ * 策略排除项（装新包时宿主自己会往里加），盖回去等于把它的改动也抹了。
+ */
+function restoreManifests(profileDir, snapshotDir) {
+  if (typeof snapshotDir !== 'string' || snapshotDir === '') return 0
+  let restored = 0
+  for (const file of ['package.json', 'pnpm-lock.yaml']) {
+    const from = join(snapshotDir, file)
+    try {
+      if (!existsSync(from)) continue
+      writeFileSync(join(profileDir, file), readFileSync(from))
+      restored += 1
+    } catch (error) {
+      writeLog('manifestRestoreFailed', [file, oneLine(error?.message ?? error, 160)])
+    }
+  }
+  if (restored > 0) {
+    // 依赖声明变了，缓存里的已装版本结论全部作废。
+    versionCache.clear()
+    invalidateScanCache()
+    writeLog('manifestRestored', [snapshotDir, restored])
+  }
+  return restored
+}
+
 function pruneSnapshots() {
   try {
     const root = snapshotRoot()
@@ -3505,6 +3541,8 @@ async function applyUpdates(ctxRef, report, settings, runner, profileDir, profil
             // 包太新：不是故障。记下门槛时刻，到点之前不再重试。
             writeLog('installTooNew', [update.name, update.target, policy.readyAt ?? ''])
             noteFailure(update.name, update.target, policy.readyAt ?? '')
+            // 同逐包路径：把 pnpm 改脏的 pin 与锁文件还原回去。
+            restoreManifests(profileDir, report.snapshot)
             report.skipped.push({
               name: update.name,
               current: update.current,
@@ -3572,6 +3610,9 @@ async function applyUpdates(ctxRef, report, settings, runner, profileDir, profil
         // 到点之前不再重试——但不能按「失败 + 抑制时长」记，那会把时间算错。
         writeLog('installTooNew', [update.name, update.target, outcome.policy.readyAt ?? ''])
         noteFailure(update.name, update.target, outcome.policy.readyAt ?? '')
+        // 策略拒绝时 pnpm 已经把 pin 与锁文件改脏了，必须还原，否则这个 profile
+        // 之后任何 pnpm 操作都会失败（0.9.15 就是被这样挡住的）。
+        restoreManifests(profileDir, report.snapshot)
         report.skipped.push({
           name: update.name,
           current: update.current,
@@ -4261,7 +4302,7 @@ function registerRoutes(scope, ctxRef) {
   }
 }
 
-export { splitAnswers, policyRejectionOf, installBatch, installOne, compareVersions, upgradeVerdict, pickRollbackTarget, readHistory, historyPath, distTagFor, cliRunner, dependencyList, installedVersion, registryTags, hotApply, runCycle, settingsOf, readOverrides, writeOverrides, takeProfileLock, releaseProfileLock, sessionAgeMinutes, activityReasons, settingsSnapshot, snapshotProfile, snapshotRoot, pruneSnapshots, nextDelayMinutes, readLogTail, logPath, pruneAll, pruneHistory, pruneLog, conflictsOf, conflictKey, applyConflictIgnore, healthOf, backupPackage, listBackups, pidAlive, looksLikeManager, toolNamesOf, pruneBackupsByAge, repositoryOf, extractVersionNotes, releaseNotesOf }
+export { restoreManifests, splitAnswers, policyRejectionOf, installBatch, installOne, compareVersions, upgradeVerdict, pickRollbackTarget, readHistory, historyPath, distTagFor, cliRunner, dependencyList, installedVersion, registryTags, hotApply, runCycle, settingsOf, readOverrides, writeOverrides, takeProfileLock, releaseProfileLock, sessionAgeMinutes, activityReasons, settingsSnapshot, snapshotProfile, snapshotRoot, pruneSnapshots, nextDelayMinutes, readLogTail, logPath, pruneAll, pruneHistory, pruneLog, conflictsOf, conflictKey, applyConflictIgnore, healthOf, backupPackage, listBackups, pidAlive, looksLikeManager, toolNamesOf, pruneBackupsByAge, repositoryOf, extractVersionNotes, releaseNotesOf }
 
 export function apply(ctx, config) {
   const ctxRef = { ctx, config }
