@@ -207,6 +207,11 @@ window.__ModuleLoader__.load({
         snapshotRestoreNoop: '当前状态已与这份快照一致，没有需要恢复的',
         snapshotRestoreFail: '恢复失败',
         snapshotLegacy: '旧快照：只有版本清单',
+        snapshotExport: '导出',
+        snapshotImport: '导入快照',
+        snapshotImported: '已导入 {n} 个插件（配置 {c}、数据 {d} 个文件），可在列表里点恢复',
+        snapshotImportFail: '导入失败',
+        snapshotImportBad: '不是有效的快照文件',
         backupNoCli: '找不到 dsh 命令行入口',
         healthTitle: '插件体检',
         healthHint: '检查已装插件的 DSH 兼容性、目录是否在盘上、历史加载状态',
@@ -485,6 +490,11 @@ window.__ModuleLoader__.load({
         snapshotRestoreNoop: 'Everything already matches this snapshot',
         snapshotRestoreFail: 'Restore failed',
         snapshotLegacy: 'Older snapshot: versions only',
+        snapshotExport: 'Export',
+        snapshotImport: 'Import snapshot',
+        snapshotImported: 'Imported {n} plugins (config {c}, {d} data files); restore it from the list',
+        snapshotImportFail: 'Import failed',
+        snapshotImportBad: 'Not a valid snapshot file',
         backupNoCli: 'dsh CLI entry not found',
         healthTitle: 'Plugin health',
         healthHint: 'Checks DSH compatibility, whether the directory is on disk, and past load failures',
@@ -2272,6 +2282,47 @@ window.__ModuleLoader__.load({
         }
       }
 
+      // 导入：读本地文件 → 校验形状 → 发给宿主落盘。宿主只存不装，
+      // 要不要恢复由用户在列表里再点一次。
+      const importFile = async (event) => {
+        const file = event?.target?.files?.[0]
+        if (file === undefined || busy !== '') return
+        setBusy('import')
+        setHint('')
+        try {
+          const text = await file.text()
+          let parsed = null
+          try {
+            parsed = JSON.parse(text)
+          } catch {
+            setHint(T.snapshotImportFail + ' · ' + T.snapshotImportBad)
+            return
+          }
+          const response = await fetch(endpoint('snapshots/import') + langQuery(), {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', accept: 'application/json' },
+            body: JSON.stringify({ snapshot: parsed }),
+          })
+          const payload = await response.json().catch(() => null)
+          if (!response.ok) {
+            setHint(T.snapshotImportFail + (payload?.reason?.code ? ' · ' + payload.reason.code : ''))
+          } else {
+            setHint(T.snapshotImported
+              .replace('{n}', String(payload?.count ?? 0))
+              .replace('{c}', (payload?.configBytes ?? 0) > 0
+                ? T.snapshotConfigYes.replace('{k}', String(Math.max(1, Math.round(payload.configBytes / 1024))))
+                : T.snapshotConfigNo)
+              .replace('{d}', String(payload?.data ?? 0)))
+          }
+          if (typeof props.onReload === 'function') await props.onReload()
+        } catch {
+          setHint(T.snapshotImportFail)
+        } finally {
+          setBusy('')
+          try { event.target.value = '' } catch {}
+        }
+      }
+
       return h('div', { className: S.card },
         h('h3', { className: S.h }, T.snapshotTitle),
         h('p', { className: S.hint }, T.snapshotHint),
@@ -2282,6 +2333,17 @@ window.__ModuleLoader__.load({
             disabled: busy !== '',
             onClick: () => void create(),
           }, busy === 'create' ? T.running : T.snapshotCreate),
+          // 导入按钮套一个隐藏的 file input：原生选择框最稳，不用自己造拖拽区。
+          h('label', { className: S.btn, style: { cursor: busy === '' ? 'pointer' : 'default' } },
+            busy === 'import' ? T.running : T.snapshotImport,
+            h('input', {
+              type: 'file',
+              accept: '.json,application/json',
+              disabled: busy !== '',
+              style: { display: 'none' },
+              onChange: (event) => void importFile(event),
+            }),
+          ),
         ),
         rows.length === 0
           ? h('span', { className: S.status }, T.snapshotEmpty)
@@ -2302,6 +2364,12 @@ window.__ModuleLoader__.load({
                     : null,
                 ),
                 h('div', { className: S.vact },
+                  // 导出走普通链接 + content-disposition：换设备时把它拷过去。
+                  h('a', {
+                    className: S.btn,
+                    href: endpoint('snapshots/export') + '?id=' + encodeURIComponent(row.id),
+                    download: 'dsh-aupdate-snapshot-' + row.id + '.json',
+                  }, T.snapshotExport),
                   h('button', {
                     type: 'button',
                     className: confirming === row.id ? S.btnPrimary : S.btn,

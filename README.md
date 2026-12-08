@@ -26,7 +26,7 @@
 - **版本管理**：列出全部可装版本，按宿主兼容性预检标红装不上的版本，任意版本一键切换、按历史一键回滚。
 - **逐版说明**：每个版本行可展开查看该版的更新说明（CHANGELOG 或 GitHub Release），点开才请求，不占 API 配额。
 - **装前备份**：每次升级前把旧版本目录整份备份，可一键恢复；备份、更新记录、运行日志按保留期自动清理。
-- **整包快照（版本 + 配置 + 数据）**：一键记下所有已装插件的版本、它们在 `cordis.patch.yml` 里的配置、以及 `~/.dsh` 下的数据文件；之后一键恢复。版本只装与快照不一致的包，配置按条目整块换回，数据文件原样写回。换机器或批量试新版本之前先拍一张。
+- **整包快照（版本 + 配置 + 数据）**：一键记下所有已装插件的版本、它们在 `cordis.patch.yml` 里的配置、以及 `~/.dsh` 下的数据文件；之后一键恢复；**快照可导出成文件、在新设备上导入**，用于换机器或重装后的迁移。版本只装与快照不一致的包，配置整份写回，数据文件原样写回。
 - **健康体检**：多重更新器、补丁条目冲突、工具名冲突、目录缺失四类提示，可按条忽略、随时恢复。
 - **安全兜底**：动手前留 profile 快照，串行安装后回读磁盘版本，装失败自动把包救回，兼容性预检在卸载 bundle 之前完成。
 - **一键卸载**：版本页直接删除插件，与安装同一条通道、同一把锁。
@@ -42,7 +42,7 @@ https://github.com/CalmSun/dsh-aupdate
 或者用命令行装到指定的 profile：
 
 ```sh
-dsh plugin --profile desktop add dsh-aupdate@0.9.21
+dsh plugin --profile desktop add dsh-aupdate@0.9.22
 ```
 
 装完重启 DSH 一次（宿主半边需要新一世代才加载），之后在插件页 `dsh-aupdate` 那一行里改设置。
@@ -52,7 +52,7 @@ dsh plugin --profile desktop add dsh-aupdate@0.9.21
 
 | 项目 | 当前依据 |
 | --- | --- |
-| 源码版本 | `0.9.21` · 以 [package.json](package.json) 为准 |
+| 源码版本 | `0.9.22` · 以 [package.json](package.json) 为准 |
 | 分发方式 | `npm` · [Releases](https://github.com/CalmSun/dsh-aupdate/releases) |
 | DSH 兼容声明 | `engines.dsh: >=0.2.0-rc.1` |
 | 宿主 Node.js | 不单独声明，跟随宿主 |

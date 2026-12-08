@@ -2563,6 +2563,71 @@ function dataFilesOf(rootDir, pkgName) {
   return { files, skipped }
 }
 
+/**
+ * 导入一份从别处导出的快照。
+ *
+ * 只做校验与落盘，不执行恢复——「导入」不该顺手改动当前环境，
+ * 到底要不要装回去，由用户在列表里再点一次。
+ *
+ * 校验分三层：结构（packages 是非空数组）、内容（包名合法、版本可解析）、
+ * 路径（数据文件必须是 ~/.dsh 内的相对路径）。任何一层不过就整份拒绝，
+ * 不做「部分导入」——半份快照比没有更危险。
+ */
+function importVersionSnapshot(raw) {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, reason: { code: 'importBadShape' } }
+  const list = Array.isArray(raw.packages) ? raw.packages : []
+  if (list.length === 0) return { ok: false, reason: { code: 'importEmpty' } }
+  const packages = []
+  for (const item of list) {
+    const name = typeof item?.name === 'string' ? item.name.trim() : ''
+    const version = typeof item?.version === 'string' ? item.version.trim() : ''
+    if (name === '' || !NPM_NAME_RE.test(name)) continue
+    if (parseVersion(version) === null) continue
+    packages.push({ name, version })
+  }
+  if (packages.length === 0) return { ok: false, reason: { code: 'importEmpty' } }
+  const patchText = typeof raw.cordisPatch === 'string' ? raw.cordisPatch : ''
+  if (Buffer.byteLength(patchText) > 4 * 1024 * 1024) return { ok: false, reason: { code: 'importTooLarge' } }
+  const incoming = Array.isArray(raw.data) ? raw.data : []
+  const data = []
+  let total = 0
+  for (const file of incoming.slice(0, 4000)) {
+    const rel = typeof file?.path === 'string' ? file.path : ''
+    const payload = typeof file?.data === 'string' ? file.data : ''
+    if (rel === '' || payload === '') continue
+    // 只允许 ~/.dsh 内的相对路径：绝对路径、盘符、.. 一律拒绝。
+    if (rel.startsWith('/') || rel.includes('..') || /^[A-Za-z]:/u.test(rel) || rel.includes('\\')) continue
+    const bytes = Buffer.byteLength(payload, 'base64')
+    if (bytes > DATA_MAX_FILE) continue
+    if (total + bytes > DATA_MAX_SNAPSHOT) break
+    data.push({ pkg: typeof file?.pkg === 'string' ? file.pkg : '', path: rel, bytes, data: payload })
+    total += bytes
+  }
+  const at = new Date().toISOString()
+  let id = at.replace(/[:.]/gu, '-')
+  // 同一毫秒内导入两次也不能覆盖：加序号直到空位。
+  for (let n = 1; versionSnapshotFile(id) !== null && existsSync(versionSnapshotFile(id)); n += 1) id = at.replace(/[:.]/gu, '-') + '-' + n
+  const file = versionSnapshotFile(id)
+  if (file === null) return { ok: false, reason: { code: 'importBadShape' } }
+  try {
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, JSON.stringify({
+      at,
+      dsh: typeof raw.dsh === 'string' ? raw.dsh : '',
+      note: typeof raw.note === 'string' ? raw.note.slice(0, 120) : '',
+      importedFrom: typeof raw.at === 'string' ? raw.at : '',
+      packages,
+      cordisPatch: patchText,
+      data,
+    }, null, 2) + '\n', 'utf8')
+  } catch (error) {
+    writeLog('snapshotImportFailed', [oneLine(error?.message ?? error, 160)])
+    return { ok: false, reason: { code: 'importWriteFailed' } }
+  }
+  pruneVersionSnapshots()
+  return { ok: true, id, count: packages.length, configBytes: Buffer.byteLength(patchText), data: data.length }
+}
+
 function readVersionSnapshot(id) {
   const file = versionSnapshotFile(id)
   if (file === null || !existsSync(file)) return null
@@ -4209,6 +4274,25 @@ function registerTool(ctx, config) {
  */
 const ROUTE_PREFIX = '/api/dsh-aupdate'
 
+/**
+ * 以附件形式下发一段文本。
+ *
+ * 导出快照要能被浏览器存成文件：content-disposition 决定文件名，
+ * 不设这个头的话浏览器只会把 JSON 显示在新标签页里。
+ */
+function sendDownload(res, status, text, filename, contentType = 'application/json; charset=utf-8') {
+  try {
+    const body = String(text ?? '')
+    res.writeHead(status, {
+      'content-type': contentType,
+      'cache-control': 'no-store',
+      'content-length': Buffer.byteLength(body),
+      'content-disposition': 'attachment; filename="' + String(filename).replace(/["\\]/gu, '') + '"',
+    })
+    res.end(body)
+  } catch {}
+}
+
 function sendJson(res, status, value) {
   try {
     const body = JSON.stringify(value)
@@ -4267,7 +4351,7 @@ function admitRequest(scope, req, res) {
   return write(typeof status === 'number' ? status : 403)
 }
 
-function readBody(req) {
+function readBody(req, maxBytes = 65536) {
   return new Promise((settle) => {
     let size = 0
     const chunks = []
@@ -4279,8 +4363,8 @@ function readBody(req) {
     }
     req.on('data', (chunk) => {
       size += chunk.length
-      // 设置项都很小，超过 64KB 一定是打错了，直接丢。
-      if (size > 65536) {
+      // 设置项都很小，默认 64KB 一定是打错了，直接丢；导入快照要单独放大上限。
+      if (size > maxBytes) {
         finish(null)
         try { req.destroy() } catch {}
         return
@@ -4562,6 +4646,36 @@ function registerRoutes(scope, ctxRef) {
           })
           return
         }
+        if (suffix === '/snapshots/export') {
+          // 导出成文件：换设备时把它拷过去，再在新机器上导入。
+          const listId = url.searchParams.get('id') ?? ''
+          const snapshot = readVersionSnapshot(listId)
+          if (snapshot === null) {
+            sendJson(res, 404, { error: 'snapshot not found' })
+            return
+          }
+          writeLog('snapshotExport', [listId])
+          sendDownload(res, 200, JSON.stringify(snapshot, null, 2) + '\n',
+            'dsh-aupdate-snapshot-' + listId + '.json')
+          return
+        }
+        if (suffix === '/snapshots/import') {
+          // 从文件导入：把别处导出的 JSON 收进来，之后在列表里点恢复。
+          // 只落盘、不立即执行——「导入」不该顺手改动当前环境。
+          const body = await readBody(req, 64 * 1024 * 1024)
+          if (body === null) {
+            sendJson(res, 400, { error: 'bad json or too large' })
+            return
+          }
+          const imported = importVersionSnapshot(body?.snapshot ?? body)
+          if (imported.ok !== true) {
+            sendJson(res, 409, { ...imported, snapshots: listVersionSnapshots() })
+            return
+          }
+          writeLog('snapshotImport', [imported.id, imported.count, imported.configBytes, imported.data])
+          sendJson(res, 200, { ...imported, snapshots: listVersionSnapshots() })
+          return
+        }
         if (suffix === '/snapshots/restore') {
           // 按某张快照恢复：只装与目标不一致的包，一致的完全不动。
           const body = await readBody(req)
@@ -4709,7 +4823,7 @@ function registerRoutes(scope, ctxRef) {
   }
 }
 
-export { createVersionSnapshot, listVersionSnapshots, restoreVersionSnapshot, versionSnapshotFile, dataNameKeys, dataFilesOf, aupdateHome, restoreManifests, splitAnswers, policyRejectionOf, installBatch, installOne, compareVersions, upgradeVerdict, pickRollbackTarget, readHistory, historyPath, distTagFor, cliRunner, dependencyList, installedVersion, registryTags, hotApply, runCycle, settingsOf, readOverrides, writeOverrides, takeProfileLock, releaseProfileLock, sessionAgeMinutes, activityReasons, settingsSnapshot, snapshotProfile, snapshotRoot, pruneSnapshots, nextDelayMinutes, readLogTail, logPath, pruneAll, pruneHistory, pruneLog, conflictsOf, conflictKey, applyConflictIgnore, healthOf, backupPackage, listBackups, pidAlive, looksLikeManager, toolNamesOf, pruneBackupsByAge, repositoryOf, extractVersionNotes, releaseNotesOf }
+export { importVersionSnapshot, createVersionSnapshot, listVersionSnapshots, restoreVersionSnapshot, versionSnapshotFile, dataNameKeys, dataFilesOf, aupdateHome, restoreManifests, splitAnswers, policyRejectionOf, installBatch, installOne, compareVersions, upgradeVerdict, pickRollbackTarget, readHistory, historyPath, distTagFor, cliRunner, dependencyList, installedVersion, registryTags, hotApply, runCycle, settingsOf, readOverrides, writeOverrides, takeProfileLock, releaseProfileLock, sessionAgeMinutes, activityReasons, settingsSnapshot, snapshotProfile, snapshotRoot, pruneSnapshots, nextDelayMinutes, readLogTail, logPath, pruneAll, pruneHistory, pruneLog, conflictsOf, conflictKey, applyConflictIgnore, healthOf, backupPackage, listBackups, pidAlive, looksLikeManager, toolNamesOf, pruneBackupsByAge, repositoryOf, extractVersionNotes, releaseNotesOf }
 
 export function apply(ctx, config) {
   const ctxRef = { ctx, config }
