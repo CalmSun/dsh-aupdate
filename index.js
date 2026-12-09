@@ -642,6 +642,8 @@ const OVERRIDEABLE = [
   // 备份根目录。空 = ~/.dsh（默认）。四类落盘（manifest 快照、按包备份、
   // 版本快照、日志）都从它派生，换盘符或换目录时改这一处即可。
   'backupRoot',
+  // 导出目录。空 = <备份目录>/aupdate-exports。想直接存到某个文件夹就填它。
+  'exportsDir',
 ]
 
 /** 四种调度模式。minutes 是原来的「间隔 N 分钟」，其余照抄竞品。 */
@@ -744,6 +746,14 @@ function writeOverrides(patch) {
       continue
     }
     if (key === 'backupRoot') {
+      const cleaned = cleanBackupRoot(raw)
+      if (cleaned === null) continue
+      handled.add(key)
+      if (cleaned === '') delete next[key]
+      else next[key] = cleaned
+      continue
+    }
+    if (key === 'exportsDir') {
       const cleaned = cleanBackupRoot(raw)
       if (cleaned === null) continue
       handled.add(key)
@@ -883,6 +893,7 @@ function settingsOf(config) {
     exclude: stringList(config?.exclude),
     // 备份根目录（空 = 默认 ~/.dsh）。四类落盘目录都从它派生。
     backupRoot: typeof config?.backupRoot === 'string' ? config.backupRoot : '',
+    exportsDir: typeof config?.exportsDir === 'string' ? config.exportsDir : '',
     // 默认允许跨大版本：这些都是 0.x 插件，按 semver 卡大版本等于几乎不更新。
     allowMajor: booleanSetting(config, 'allowMajor', true),
     // 默认不装预发布。注意：走 next 标签的包（@deepseek-ai/dsh-*）是显式选择，
@@ -2644,8 +2655,17 @@ function importVersionSnapshot(raw) {
   return { ok: true, id, count: packages.length, configBytes: Buffer.byteLength(patchText), data: data.length }
 }
 
-/** 导出的文件放这里：<备份目录>/aupdate-exports/。 */
+/**
+ * 导出的文件放这里。
+ *
+ * 默认是 <备份目录>/aupdate-exports/；设置里填了「导出目录」就直接用那一个，
+ * 不再套子目录——用户想直接落到某个文件夹时，多一层 aupdate-exports 是多余的。
+ */
 function exportsRoot() {
+  try {
+    const configured = cleanBackupRoot(readOverrides().exportsDir)
+    if (typeof configured === 'string' && configured !== '') return configured
+  } catch {}
   return join(aupdateHome(), 'aupdate-exports')
 }
 
@@ -4666,6 +4686,22 @@ function registerRoutes(scope, ctxRef) {
           }
           return
         }
+        if (suffix === '/snapshots/export') {
+          // 导出成文件：换设备时把它拷过去，再在新机器上导入。
+          // 这是 GET：客户端用 fetch 取字节再 blob 保存，所以必须挂在 GET 分支里。
+          // 0.9.22 曾把它错放进 POST 分支，结果 GET 请求一路落到 404，
+          // 界面上的「下载」就一直报「下载失败 · 404」。
+          const listId = url.searchParams.get('id') ?? ''
+          const snapshot = readVersionSnapshot(listId)
+          if (snapshot === null) {
+            sendJson(res, 404, { error: 'snapshot not found' })
+            return
+          }
+          writeLog('snapshotExport', [listId])
+          sendDownload(res, 200, JSON.stringify(snapshot, null, 2) + '\n',
+            'dsh-aupdate-snapshot-' + listId + '.json')
+          return
+        }
         sendJson(res, 404, { error: 'unknown endpoint' })
         return
       }
@@ -4761,19 +4797,6 @@ function registerRoutes(scope, ctxRef) {
             ...outcome,
             snapshots: listVersionSnapshots(),
           })
-          return
-        }
-        if (suffix === '/snapshots/export') {
-          // 导出成文件：换设备时把它拷过去，再在新机器上导入。
-          const listId = url.searchParams.get('id') ?? ''
-          const snapshot = readVersionSnapshot(listId)
-          if (snapshot === null) {
-            sendJson(res, 404, { error: 'snapshot not found' })
-            return
-          }
-          writeLog('snapshotExport', [listId])
-          sendDownload(res, 200, JSON.stringify(snapshot, null, 2) + '\n',
-            'dsh-aupdate-snapshot-' + listId + '.json')
           return
         }
         if (suffix === '/snapshots/export-to') {
