@@ -3086,18 +3086,6 @@ async function uninstallOne(ctxRef, pkgName, registry = '') {
  * 本机实际拿到的实例与方法名列出来，交给用户和后续开发判断能不能真正替代市场
  * 的安装方案——接口签名不能靠猜，必须先看清本机暴露了什么。
  */
-function managerProbe(ctxRef) {
-  const manager = serviceOf(ctxRef.ctx, 'pluginManager')
-  if (manager === null || manager === undefined) return { available: false, methods: [] }
-  const methods = []
-  for (const candidate of ['listBundles', 'listPlugins', 'removeBundle', 'setBundleEnabled', 'updateBundle', 'inspect']) {
-    try {
-      if (typeof manager[candidate] === 'function') methods.push(candidate)
-    } catch {}
-  }
-  return { available: true, methods }
-}
-
 /**
  * 体检 / 冲突 / 备份列表的短时缓存。
  *
@@ -4404,25 +4392,6 @@ function registerTool(ctx, config) {
  */
 const ROUTE_PREFIX = '/api/dsh-aupdate'
 
-/**
- * 以附件形式下发一段文本。
- *
- * 导出快照要能被浏览器存成文件：content-disposition 决定文件名，
- * 不设这个头的话浏览器只会把 JSON 显示在新标签页里。
- */
-function sendDownload(res, status, text, filename, contentType = 'application/json; charset=utf-8') {
-  try {
-    const body = String(text ?? '')
-    res.writeHead(status, {
-      'content-type': contentType,
-      'cache-control': 'no-store',
-      'content-length': Buffer.byteLength(body),
-      'content-disposition': 'attachment; filename="' + String(filename).replace(/["\\]/gu, '') + '"',
-    })
-    res.end(body)
-  } catch {}
-}
-
 function sendJson(res, status, value) {
   try {
     const body = JSON.stringify(value)
@@ -4591,7 +4560,6 @@ function settingsSnapshot(config, ctxRef, lang) {
     conflictsIgnored: split.dropped,
     // 宿主的插件管理服务：只探测、不调用。这里把本机实际拿到的方法列出来，
     // 用来判断后续能不能用它替代市场自己的安装方案。
-    manager: managerProbe(ctxRef),
     // 保留期限也放在 state 里：设置页显示当前选择，并且按它算出「下次会清掉什么」。
     retention: {
       historyDays: settings.historyRetentionDays,
@@ -4684,22 +4652,6 @@ function registerRoutes(scope, ctxRef) {
           } catch (error) {
             sendJson(res, 502, { error: oneLine(error?.message ?? error, 200) })
           }
-          return
-        }
-        if (suffix === '/snapshots/export') {
-          // 导出成文件：换设备时把它拷过去，再在新机器上导入。
-          // 这是 GET：客户端用 fetch 取字节再 blob 保存，所以必须挂在 GET 分支里。
-          // 0.9.22 曾把它错放进 POST 分支，结果 GET 请求一路落到 404，
-          // 界面上的「下载」就一直报「下载失败 · 404」。
-          const listId = url.searchParams.get('id') ?? ''
-          const snapshot = readVersionSnapshot(listId)
-          if (snapshot === null) {
-            sendJson(res, 404, { error: 'snapshot not found' })
-            return
-          }
-          writeLog('snapshotExport', [listId])
-          sendDownload(res, 200, JSON.stringify(snapshot, null, 2) + '\n',
-            'dsh-aupdate-snapshot-' + listId + '.json')
           return
         }
         sendJson(res, 404, { error: 'unknown endpoint' })

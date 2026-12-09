@@ -209,12 +209,7 @@ window.__ModuleLoader__.load({
         snapshotLegacy: '旧快照：只有版本清单',
         deleteLabel: '删除',
         snapshotExport: '保存到指定文件夹',
-        snapshotDownload: '下载到浏览器',
         snapshotExportHint: '把快照写成 json 直接存进「导出目录」——想放进指定文件夹就用这个',
-        snapshotDownloadHint: '浏览器会存到它自己的默认下载目录，网页无权指定文件夹；要给到指定目录请用「导出到备份目录」',
-        snapshotDownloaded: '已交给浏览器下载，请到它的默认下载目录查看',
-        snapshotDownloadFail: '下载失败',
-        snapshotExportPath: '导出目录：{p}',
         exportsDirLabel: '导出目录',
         exportsDirHint: '留空用 <备份目录>/aupdate-exports。想直接存进某个文件夹就填它（留空即可回到默认）',
         snapshotExported: '已导出到 {p}',
@@ -228,7 +223,7 @@ window.__ModuleLoader__.load({
         backupDeleteConfirm: '确认删除？',
         backupDeleteHint: '只删这份备份副本，不影响正在用的包',
         snapshotImport: '导入快照',
-        snapshotPath: '保存位置：{p}',
+        snapshotPaths: '快照：{v} · 导出：{e}',
         backupRootLabel: '备份目录',
         backupRootHint: '留空用默认的 ~/.dsh。填绝对路径（如 D:\\dsh-backup）会把按包备份、版本快照与 manifest 快照都改存到那里；已有的旧文件不会自动搬过去',
         snapshotImported: '已导入 {n} 个插件（配置 {c}、数据 {d} 个文件），可在列表里点恢复',
@@ -514,12 +509,7 @@ window.__ModuleLoader__.load({
         snapshotLegacy: 'Older snapshot: versions only',
         deleteLabel: 'Delete',
         snapshotExport: 'Save to chosen folder',
-        snapshotDownload: 'Download in browser',
         snapshotExportHint: 'Writes the snapshot as json straight into the export folder - use this for a chosen location',
-        snapshotDownloadHint: 'The browser saves it to its own default download folder; a page cannot choose a folder. Use Export to backup folder for a specific location',
-        snapshotDownloaded: 'Handed to the browser; check its default download folder',
-        snapshotDownloadFail: 'Download failed',
-        snapshotExportPath: 'Export folder: {p}',
         exportsDirLabel: 'Export folder',
         exportsDirHint: 'Leave empty for <backup folder>/aupdate-exports. Fill an absolute path to save straight into that folder',
         snapshotExported: 'Exported to {p}',
@@ -533,7 +523,7 @@ window.__ModuleLoader__.load({
         backupDeleteConfirm: 'Delete?',
         backupDeleteHint: 'Deletes only this backup copy; the package in use is untouched',
         snapshotImport: 'Import snapshot',
-        snapshotPath: 'Saved to: {p}',
+        snapshotPaths: 'Snapshots: {v} · Exports: {e}',
         backupRootLabel: 'Backup directory',
         backupRootHint: 'Leave empty for ~/.dsh. An absolute path (e.g. D:\\dsh-backup) moves package backups, version snapshots and manifest snapshots there; existing files are not moved automatically',
         snapshotImported: 'Imported {n} plugins (config {c}, {d} data files); restore it from the list',
@@ -2361,39 +2351,8 @@ window.__ModuleLoader__.load({
         }
       }
 
-      // 下载到浏览器：不能用 <a href> 直接跳——那是普通导航请求，拿不到宿主
-      // 准入要的凭据，点了只会 401/没反应。改成与其它接口同样的 fetch 取字节，
-      // 再用 blob + 临时链接触发保存。落点是浏览器默认下载目录（页面无权指定）。
-      const download = async (row) => {
-        if (busy !== '') return
-        setBusy('download:' + row.id)
-        setHint('')
-        try {
-          const response = await fetch(endpoint('snapshots/export') + '?id=' + encodeURIComponent(row.id), {
-            headers: { accept: 'application/json' },
-            cache: 'no-store',
-          })
-          if (!response.ok) {
-            setHint(T.snapshotDownloadFail + ' · ' + response.status)
-            return
-          }
-          const blob = await response.blob()
-          const url = URL.createObjectURL(blob)
-          const link = document.createElement('a')
-          link.href = url
-          link.download = 'dsh-aupdate-snapshot-' + row.id + '.json'
-          link.rel = 'noopener'
-          document.body.appendChild(link)
-          link.click()
-          link.remove()
-          setTimeout(() => { try { URL.revokeObjectURL(url) } catch {} }, 10000)
-          setHint(T.snapshotDownloaded)
-        } catch {
-          setHint(T.snapshotDownloadFail)
-        } finally {
-          setBusy('')
-        }
-      }
+      // 「下载到浏览器」已移除：它和「保存到指定文件夹」产出同一个文件，只是落点不同；
+      // 而浏览器不允许页面选择文件夹，留着只会让人以为能指定目录。同一个动作只留一个入口。
 
       // 删除快照：两次点击确认。只删快照文件，不动已装插件。
       const remove = async (id) => {
@@ -2524,10 +2483,11 @@ window.__ModuleLoader__.load({
         h('h3', { className: S.h }, T.snapshotTitle),
         h('p', { className: S.hint }, T.snapshotHint),
         // 保存位置直接写出来：以前只在后台落盘、界面不说，用户没法确认存哪了。
+        // 两个路径合成一行，少占两行高度；分隔符与其它信息行一致。
         h('p', { className: S.hint },
-          T.snapshotPath.replace('{p}', String(props.state?.paths?.versionSnapshots ?? '—'))),
-        h('p', { className: S.hint },
-          T.snapshotExportPath.replace('{p}', String(props.state?.paths?.exports ?? '—'))),
+          T.snapshotPaths
+            .replace('{v}', String(props.state?.paths?.versionSnapshots ?? '—'))
+            .replace('{e}', String(props.state?.paths?.exports ?? '—'))),
         h('div', { className: S.actions },
           h('button', {
             type: 'button',
@@ -2577,13 +2537,6 @@ window.__ModuleLoader__.load({
                     title: T.snapshotExportHint,
                     onClick: () => void exportTo(row.id),
                   }, busy === 'export:' + row.id ? T.running : T.snapshotExport),
-                  h('button', {
-                    type: 'button',
-                    className: S.btn,
-                    disabled: busy !== '',
-                    title: T.snapshotDownloadHint,
-                    onClick: () => void download(row),
-                  }, busy === 'download:' + row.id ? T.running : T.snapshotDownload),
                   h('button', {
                     type: 'button',
                     className: confirming === row.id ? S.btnPrimary : S.btn,
