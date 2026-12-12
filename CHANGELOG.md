@@ -9,6 +9,24 @@
 > `package.json`（是拿前一个提交的状态发布的）。因此它们**没有对应的 git tag 与 Release**，
 > 也不在下面的 `## [x.y.z]` 列表里。要装请用 npm 版本号，或直接装 latest。
 
+## [0.9.28] — 2026-12-12
+
+### 修复
+
+- **设置页永远「读不到设置」**：`connection.admit` 在宿主 0.2.3（`0.2.3-alpha.3` 实测）上必然抛
+  `cannot get property "connection.authentication" without inject`，被准入收成 503。
+  原因不在宿主在放行与否：宿主自己的门禁用真实实例调用、照常放行，我们这边经
+  `reflect.get` 拿到的是 traceable 代理，代理把 `authentication` 的读转发到调用方 ctx，
+  而本插件没 inject 该服务，一读就抛。准入现在先用 `cordis.original` 解包到真实实例、
+  以它为 `this` 调用 `admit`（老宿主的 `requestRejection` 同路）；解不开时原样用，行为不变。
+  自动更新一直正常（不走这条准入），设置页恢复后照常读写。实测 DSH `0.2.3-alpha.3`：
+  修复前 `/api/dsh-aupdate/state` 被我们自己以 503 拒绝，修复后正常返回设置快照。
+
+### 测试
+
+- 新增 `tools/check-admit-request.mjs`：用 cordis 式 traceable 代理复现该抛错，覆盖
+  代理下放行/拒绝（401 而非 503）、无代理、老宿主 `requestRejection` 与无 connection 五种情况。
+
 ## [0.9.27] — 2026-12-09
 
 精简：去掉重复的下载入口与一段死代码，合并重复的路径行。

@@ -4432,16 +4432,25 @@ function admitRequest(scope, req, res) {
     return true
   }
   if (connection === null) return write(503)
+  // serviceOf 走 reflect.get，拿到的是 cordis 的 traceable 代理，不是服务实例本身。
+  // 宿主 0.2.3 起，代理的 get 会把 `authentication` 这类「connection.<prop> 恰好也是
+  // 已注册服务名」的读转发到调用方 ctx：本插件没 inject `connection.authentication`，
+  // 一读就抛 `cannot get property "connection.authentication" without inject`。
+  // admit 内部第一步信任检查能过，走到 `this.authentication` 就抛，被下面的 catch
+  // 收成 503 —— 界面于是永远「读不到设置」，而宿主自己的门禁（用真实实例）照常放行。
+  // cordis.original 是代理的官方解包口（get trap 第一行就返回 target），解开后以真实
+  // 实例为 this 调用；解不开（不是代理）时原样用，老宿主行为不变。
+  const realConnection = propOf(connection, Symbol.for('cordis.original')) ?? connection
   let status
   try {
-    const admit = propOf(connection, 'admit')
+    const admit = propOf(realConnection, 'admit')
     if (typeof admit === 'function') {
-      const verdict = admit.call(connection, req)
+      const verdict = admit.call(realConnection, req)
       status = verdict && typeof verdict === 'object' ? verdict.rejection : undefined
     } else {
-      const reject = propOf(connection, 'requestRejection')
+      const reject = propOf(realConnection, 'requestRejection')
       if (typeof reject !== 'function') return write(503)
-      status = reject.call(connection, req)
+      status = reject.call(realConnection, req)
     }
   } catch {
     return write(503)
@@ -4948,7 +4957,7 @@ function registerRoutes(scope, ctxRef) {
   }
 }
 
-export { cleanBackupRoot, versionSnapshotRoot, backupRoot, exportsRoot, exportVersionSnapshot, deleteVersionSnapshot, deletePackageBackup, importVersionSnapshot, createVersionSnapshot, listVersionSnapshots, restoreVersionSnapshot, versionSnapshotFile, dataNameKeys, dataFilesOf, aupdateHome, restoreManifests, splitAnswers, policyRejectionOf, installBatch, installOne, compareVersions, upgradeVerdict, pickRollbackTarget, readHistory, historyPath, distTagFor, cliRunner, dependencyList, installedVersion, registryTags, hotApply, runCycle, settingsOf, readOverrides, writeOverrides, takeProfileLock, releaseProfileLock, sessionAgeMinutes, activityReasons, settingsSnapshot, snapshotProfile, snapshotRoot, pruneSnapshots, nextDelayMinutes, readLogTail, logPath, pruneAll, pruneHistory, pruneLog, conflictsOf, conflictKey, applyConflictIgnore, healthOf, backupPackage, listBackups, pidAlive, looksLikeManager, toolNamesOf, pruneBackupsByAge, repositoryOf, extractVersionNotes, releaseNotesOf }
+export { cleanBackupRoot, versionSnapshotRoot, backupRoot, exportsRoot, exportVersionSnapshot, deleteVersionSnapshot, deletePackageBackup, importVersionSnapshot, createVersionSnapshot, listVersionSnapshots, restoreVersionSnapshot, versionSnapshotFile, dataNameKeys, dataFilesOf, aupdateHome, restoreManifests, splitAnswers, policyRejectionOf, installBatch, installOne, compareVersions, upgradeVerdict, pickRollbackTarget, readHistory, historyPath, distTagFor, cliRunner, dependencyList, installedVersion, registryTags, hotApply, runCycle, settingsOf, readOverrides, writeOverrides, takeProfileLock, releaseProfileLock, sessionAgeMinutes, activityReasons, settingsSnapshot, snapshotProfile, snapshotRoot, pruneSnapshots, nextDelayMinutes, readLogTail, logPath, pruneAll, pruneHistory, pruneLog, conflictsOf, conflictKey, applyConflictIgnore, healthOf, backupPackage, listBackups, pidAlive, looksLikeManager, toolNamesOf, pruneBackupsByAge, repositoryOf, extractVersionNotes, releaseNotesOf, admitRequest }
 
 export function apply(ctx, config) {
   const ctxRef = { ctx, config }
