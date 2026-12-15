@@ -9,6 +9,29 @@
 > `package.json`（是拿前一个提交的状态发布的）。因此它们**没有对应的 git tag 与 Release**，
 > 也不在下面的 `## [x.y.z]` 列表里。要装请用 npm 版本号，或直接装 latest。
 
+## [1.0.2] — 2026-12-15
+
+修整机快照的数据目录错位：配置了备份目录之后，快照收不到真正的 ~/.dsh 插件数据，恢复也会写错位置；另修若干边界问题。
+
+### 修复
+
+- **整机快照的数据文件找错目录**（0.9.23 引入）：快照创建与恢复都用了 `aupdateHome()`，而它会优先返回用户设置的「备份目录」（如 `D:\下载\文档\backup`）。结果配置了备份目录之后：快照从备份目录里按名字找「插件数据」，真正的 `~/.dsh` 插件数据一个都收不到（日志里「数据 1 个文件」收的是导出目录里那份旧快照本身）；恢复时又把数据写进备份目录而不是 `~/.dsh`。新增 `dataHome()` 专指宿主数据目录（`~/.dsh`，测试可用 `DSH_AUPDATE_DATA_HOME` / `AUPDATE_HOME` 重定向），创建与恢复统一改用它；`/state.paths` 增加 `data` 字段。
+- **dsh-aupdate 自己的落盘被当成插件数据收进快照**：`dataFilesOf` 对 `dsh-aupdate` 跳过，并排除 `aupdate-backups/exports/snapshots/version-snapshots` 四个目录。旧快照里已经收进去的旧快照文件不受影响，但新快照不会再自我嵌套。
+- **批量安装部分成功时整份还原 manifest**：策略拒绝（minimumReleaseAge）后原来一律 `restoreManifests`，会把同一轮里已经装成功的包也退回旧 pin，而 `node_modules` 里已是新版，清单与磁盘对不上。现在只有「这一轮一个都没装成功」时才整份还原；快照恢复路径同理。`restoreManifests` 增加 `keep` 参数备用。
+- **hotApply 的超时定时器未清理**：成功路径上 180 秒的 `setTimeout` 一直挂着，每热重载一次就多一个。改为在 `finally` 里 `clearTimeout`。
+
+### 效率
+
+- **`listVersionSnapshots()` 加缓存**：它要把每张快照 JSON 整份读出来（含 base64 数据，可达数百 KB），而 `/state` 每 15 秒被拉一次。现在按「目录 + 文件名 + mtime + 大小」做戳，没变化直接返回上次结果。
+
+### 文案
+
+- 整机快照说明里的「~/.dsh 下的数据文件」改为「宿主数据目录（~/.dsh）下的插件数据文件」，中英文同步。
+
+### 测试
+
+- 新增 `aupdate-102-test.mjs`：覆盖 `dataHome()` 与 `backupRoot` 分离（配置 backupRoot 后快照仍从 ~/.dsh 取数据、恢复到 ~/.dsh）、dsh-aupdate 自我排除、aupdate-* 目录排除、`restoreManifests` 的 keep 语义、`listVersionSnapshots` 缓存命中与失效。
+
 ## [1.0.1] — 2026-12-15
 
 两块备份并存并改名为「离线包副本（按包）」与「整机快照（版本 + 配置 + 数据）」，同时补上交叉指引，说清各自分工与何时用哪个。本次没有功能变更，也不改数据结构。

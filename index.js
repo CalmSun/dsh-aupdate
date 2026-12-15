@@ -2565,12 +2565,28 @@ function versionSnapshotFile(id) {
 }
 
 /** 列出所有版本快照，新的在前。 */
+let snapshotListCache = { stamp: '', value: [] }
+
 function listVersionSnapshots() {
   const rows = []
+  let stamp = ''
   try {
     const root = versionSnapshotRoot()
-    for (const entry of readdirSync(root, { withFileTypes: true })) {
-      if (!entry.isFile() || !entry.name.endsWith('.json')) continue
+    // 每张快照都可能带几百 KB 的数据文件（base64），而 /state 每 15 秒被拉一次。
+    // 目录里文件的名字、mtime、大小都没变就直接用上次的结果，别反复读整份 JSON。
+    const entries = readdirSync(root, { withFileTypes: true })
+      .filter((entry) => entry.isFile() && entry.name.endsWith('.json'))
+    const parts = []
+    for (const entry of entries) {
+      try {
+        const info = statSync(join(root, entry.name))
+        parts.push(entry.name + ':' + info.mtimeMs + ':' + info.size)
+      } catch {}
+    }
+    parts.sort()
+    stamp = root + '|' + parts.join('|')
+    if (stamp !== '' && snapshotListCache.stamp === stamp) return snapshotListCache.value
+    for (const entry of entries) {
       const raw = readJson(join(root, entry.name))
       if (raw === null || !Array.isArray(raw.packages)) continue
       rows.push({
@@ -2589,6 +2605,7 @@ function listVersionSnapshots() {
   } catch {}
   // 文件名就是时间戳，倒序即时间倒序；不靠 mtime，复制过来的文件也不会排错。
   rows.sort((a, b) => (a.id < b.id ? 1 : a.id > b.id ? -1 : 0))
+  if (stamp !== '') snapshotListCache = { stamp, value: rows }
   return rows
 }
 
@@ -2619,7 +2636,8 @@ function pruneVersionSnapshots() {
  */
 function createVersionSnapshot(ctxRef, note = '') {
   const profileDir = profileDirOf(ctxRef.ctx)
-  const rootDir = aupdateHome()
+  // 数据文件在 ~/.dsh 里找，不能跟着 backupRoot 走（见 dataHome 的说明）。
+  const rootDir = dataHome()
   // 配置整份存：见上面 cordisPatchPath 的说明（按条目匹配覆盖率太低）。
   let patchText = ''
   try {
@@ -2711,7 +2729,15 @@ function dataNameKeys(pkgName) {
  * @linxin666/dsh-pet 的却叫 pet.json。所以按包名归一出的短名去匹配顶层条目名，
  * 并且只收小体积的配置类文件、跳过日志——宁可少收，不能把无关文件装进快照。
  */
+// dsh-aupdate 自己的落盘（备份、快照、导出、历史、日志）：它们不是「插件数据」，
+// 收进快照会让快照里再套一份旧快照，越拍越大。
+const SELF_ENTRIES = new Set([
+  'aupdate-backups', 'aupdate-exports', 'aupdate-snapshots', 'aupdate-version-snapshots',
+  'aupdate-settings.json', 'aupdate-history.json', 'aupdate-lastrun.json', 'aupdate-failures.json', 'aupdate.log',
+])
+
 function dataFilesOf(rootDir, pkgName) {
+  if (pkgName === 'dsh-aupdate') return { files: [], skipped: 0 }
   const keys = dataNameKeys(pkgName)
   if (keys.length === 0) return { files: [], skipped: 0 }
   const files = []
@@ -2726,6 +2752,8 @@ function dataFilesOf(rootDir, pkgName) {
   for (const entry of entries) {
     const name = String(entry.name).toLowerCase()
     if (/[.]log$/u.test(name)) continue
+    // 本插件自己的存储目录永远不当数据收（即使别的包名恰好也匹配上）。
+    if (SELF_ENTRIES.has(entry.name) || entry.name.startsWith('dsh-aupdate-snapshot-')) continue
     if (!keys.some((key) => name === key || name.startsWith(key + '.') || name.startsWith(key + '-') || name.startsWith(key + '_'))) continue
     const full = join(rootDir, entry.name)
     if (entry.isDirectory()) {
@@ -2977,7 +3005,8 @@ async function restoreVersionSnapshot(ctxRef, id, options = {}) {
     // ── 数据：把快照里的文件写回去 ──────────────────────────
     let dataRestored = 0
     if (restoreData && dataFiles.length > 0) {
-      const rootDir = aupdateHome()
+      // 写回宿主的数据目录（~/.dsh），不是备份目录。
+      const rootDir = dataHome()
       for (const file of dataFiles) {
         const rel = typeof file?.path === 'string' ? file.path : ''
         // 只允许相对路径，且不许跳出 ~/.dsh：快照文件也可能被手改过。
@@ -3012,7 +3041,8 @@ async function restoreVersionSnapshot(ctxRef, id, options = {}) {
         })
       } else if (outcome.policy !== undefined && outcome.policy !== null) {
         // 策略拒绝：pnpm 已把 pin 与锁文件改脏，必须还原（同 0.9.16 的处理）。
-        restoreManifests(profileDir, snapshotBefore?.dir ?? '')
+        // 已经恢复成功的包不能跟着退回，否则清单与磁盘对不上。
+        if (!results.some((row) => row.ok === true)) restoreManifests(profileDir, snapshotBefore?.dir ?? '')
       } else if (outcome.vanished !== true) {
         noteFailure(item.name, item.version)
       }
@@ -3589,6 +3619,24 @@ function aupdateHome() {
   return dirname(settingsPath())
 }
 
+/**
+ * 插件数据文件所在的那个「~/.dsh」。
+ *
+ * 它和 aupdateHome() 是两回事：aupdateHome() 是「备份存哪」（用户可改成
+ * D:\backup 之类的目录），这里必须始终是宿主放插件数据的 ~/.dsh。
+ * 1.0.1 及以前创建/恢复快照时误用了 aupdateHome()，把备份目录当成了数据目录：
+ * 配置了 backupRoot 的用户，快照里收的是备份目录下碰巧名字对得上的文件，
+ * 真正的 ~/.dsh 插件数据一个都没收到，恢复时还会写错地方。
+ * 测试可用 AUPDATE_HOME（或更明确的 DSH_AUPDATE_DATA_HOME）把它指到临时目录。
+ */
+function dataHome() {
+  const explicit = process.env.DSH_AUPDATE_DATA_HOME
+  if (typeof explicit === 'string' && explicit !== '') return explicit
+  const override = process.env.AUPDATE_HOME
+  if (typeof override === 'string' && override !== '') return override
+  return dirname(settingsPath())
+}
+
 function snapshotRoot() {
   const override = process.env.AUPDATE_SNAPSHOT_ROOT
   if (typeof override === 'string' && override !== '') return override
@@ -3641,10 +3689,14 @@ function snapshotProfile(profileDir, now) {
  * 只还原这两份，不动 pnpm-workspace.yaml：那个文件里可能有宿主机刚追加的
  * 策略排除项（装新包时宿主自己会往里加），盖回去等于把它的改动也抹了。
  */
-function restoreManifests(profileDir, snapshotDir) {
+function restoreManifests(profileDir, snapshotDir, keep = []) {
   if (typeof snapshotDir !== 'string' || snapshotDir === '') return 0
   let restored = 0
   for (const file of ['package.json', 'pnpm-lock.yaml']) {
+    // 同一轮里别的包已经装成功了：整份还原会把它们的 pin 也退回旧版，
+    // 而 node_modules 里已经是新版本，清单和磁盘对不上，下次 pnpm 还会报锁文件不一致。
+    // 有成功项时只还原「还没被成功改过」的文件，交给调用方用 keep 传进来。
+    if (keep.includes(file)) continue
     const from = join(snapshotDir, file)
     try {
       if (!existsSync(from)) continue
@@ -3960,10 +4012,11 @@ async function hotApply(ctx, requiredBefore) {
   const inside = async () => hmr.reconcileProfile(baseline)
   const run = () => (context === null ? hmr.runExclusive(inside) : context.exit(() => hmr.runExclusive(inside)))
   let timedOut = false
+  let timeoutTimer = null
   const timeout = new Promise((resolvePromise) => {
     // 这个定时器被 await 着，不能 unref：一旦没有别的句柄撑着事件循环，
     // unref 的定时器永远不会触发，Promise.race 就永远停在那儿。
-    setTimeout(() => {
+    timeoutTimer = setTimeout(() => {
       timedOut = true
       resolvePromise(null)
     }, RELOAD_TIMEOUT_MS)
@@ -4000,6 +4053,10 @@ async function hotApply(ctx, requiredBefore) {
     return { status: 'done', reason: { code: 'reloadDone' }, warnings }
   } catch (error) {
     return { status: 'failed', reason: oneLine(error?.message ?? error, 400) }
+  } finally {
+    // 成功路径上这个 180 秒的定时器原来一直挂着，热重载一次就多一个；
+    // 清掉它，别让进程为一个没人要的 timeout 继续撑着。
+    if (timeoutTimer !== null) clearTimeout(timeoutTimer)
   }
 }
 function beginningRun(mode, ctxRef, options = {}) {
@@ -4278,7 +4335,10 @@ async function applyUpdates(ctxRef, report, settings, runner, profileDir, profil
             writeLog('installTooNew', [update.name, update.target, policy.readyAt ?? ''])
             noteFailure(update.name, update.target, policy.readyAt ?? '')
             // 同逐包路径：把 pnpm 改脏的 pin 与锁文件还原回去。
-            restoreManifests(profileDir, report.snapshot)
+            // 但这一批里若已经有包装成功了，就不能整份还原——那会把成功者的
+            // pin 也退回旧版，而 node_modules 里已是新版本，两边对不上。
+            // pnpm 对多个包是一次事务，全失败时整份还原是安全的。
+            if (!report.installed.some((row) => row.ok === true)) restoreManifests(profileDir, report.snapshot)
             report.skipped.push({
               name: update.name,
               current: update.current,
@@ -4348,7 +4408,9 @@ async function applyUpdates(ctxRef, report, settings, runner, profileDir, profil
         noteFailure(update.name, update.target, outcome.policy.readyAt ?? '')
         // 策略拒绝时 pnpm 已经把 pin 与锁文件改脏了，必须还原，否则这个 profile
         // 之后任何 pnpm 操作都会失败（0.9.15 就是被这样挡住的）。
-        restoreManifests(profileDir, report.snapshot)
+        // 但同一轮里已经装成功的包不能跟着退回：它们的 pin 必须留在新版，
+        // 否则清单说旧版、磁盘是新版，下次 pnpm 会因为锁文件不一致直接失败。
+        if (!report.installed.some((row) => row.ok === true)) restoreManifests(profileDir, report.snapshot)
         report.skipped.push({
           name: update.name,
           current: update.current,
@@ -4730,6 +4792,8 @@ function settingsSnapshot(config, ctxRef, lang) {
       versionSnapshots: versionSnapshotRoot(),
       snapshots: snapshotRoot(),
       exports: exportsRoot(),
+      // 插件数据所在目录（不跟 backupRoot 走），界面上用来说明数据从哪来。
+      data: dataHome(),
     },
     // 按包备份：界面要能列出「这个包还留过哪几份」，恢复按钮就从这里出。
     backups: scan.backups,
@@ -5138,7 +5202,7 @@ function registerRoutes(scope, ctxRef) {
   }
 }
 
-export { cleanBackupRoot, versionSnapshotRoot, backupRoot, exportsRoot, exportVersionSnapshot, deleteVersionSnapshot, deletePackageBackup, importVersionSnapshot, createVersionSnapshot, listVersionSnapshots, restoreVersionSnapshot, versionSnapshotFile, dataNameKeys, dataFilesOf, aupdateHome, restoreManifests, splitAnswers, policyRejectionOf, installBatch, installOne, compareVersions, satisfiesRange, dshRequirementOf, dshRequirementOk, upgradeVerdict, pickRollbackTarget, readHistory, historyPath, distTagFor, cliRunner, dependencyList, installedVersion, registryTags, hotApply, runCycle, settingsOf, readOverrides, writeOverrides, takeProfileLock, releaseProfileLock, sessionAgeMinutes, activityReasons, settingsSnapshot, snapshotProfile, snapshotRoot, pruneSnapshots, nextDelayMinutes, readLogTail, logPath, pruneAll, pruneHistory, pruneLog, conflictsOf, conflictKey, applyConflictIgnore, healthOf, backupPackage, listBackups, pidAlive, looksLikeManager, toolNamesOf, pruneBackupsByAge, repositoryOf, extractVersionNotes, releaseNotesOf }
+export { dataHome, cleanBackupRoot, versionSnapshotRoot, backupRoot, exportsRoot, exportVersionSnapshot, deleteVersionSnapshot, deletePackageBackup, importVersionSnapshot, createVersionSnapshot, listVersionSnapshots, restoreVersionSnapshot, versionSnapshotFile, dataNameKeys, dataFilesOf, aupdateHome, restoreManifests, splitAnswers, policyRejectionOf, installBatch, installOne, compareVersions, satisfiesRange, dshRequirementOf, dshRequirementOk, upgradeVerdict, pickRollbackTarget, readHistory, historyPath, distTagFor, cliRunner, dependencyList, installedVersion, registryTags, hotApply, runCycle, settingsOf, readOverrides, writeOverrides, takeProfileLock, releaseProfileLock, sessionAgeMinutes, activityReasons, settingsSnapshot, snapshotProfile, snapshotRoot, pruneSnapshots, nextDelayMinutes, readLogTail, logPath, pruneAll, pruneHistory, pruneLog, conflictsOf, conflictKey, applyConflictIgnore, healthOf, backupPackage, listBackups, pidAlive, looksLikeManager, toolNamesOf, pruneBackupsByAge, repositoryOf, extractVersionNotes, releaseNotesOf }
 
 export function apply(ctx, config) {
   const ctxRef = { ctx, config }
