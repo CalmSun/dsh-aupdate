@@ -14,12 +14,21 @@ queue is flushed before reading, so lines from the check you just triggered are
 already there. Timestamps render in local time, rotation past 1 MB is called out,
 and the total line count is shown.
 
-All four routes go through the host's connection admission (`connection.admit`, or
-`requestRejection` on older hosts) first: a rejection answers 401/403, and a missing
-or throwing `connection` service answers 503. Checking only the loopback address is
-not an admission decision — any web page in the browser can reach 127.0.0.1.
-`/state` and `/logs` are gated too; they expose the whole settings object and read
-the log file off disk.
+The host WebServer authenticates and origin-checks these routes first. Since DSH 0.2.2
+it passes the admitted Peer as the handler's third argument, and `/state`, `/logs`,
+`/notes` and `/versions` use that decision directly. An anonymous route may pass
+`undefined`, so detect whether the argument was supplied rather than whether it is
+truthy. On DSH 0.3 do not call `connection.admit(req)` again: the connection service
+reads `connection.authentication`, which the proxy from a dynamic inject scope was
+not given, so the call throws `without inject` and our fallback turns it into 503 —
+the page then reports that the backend route is not available.
+
+Only an older host that passes no third argument falls back to `connection.admit` /
+`requestRejection`: a rejection answers 401/403, and a missing or throwing
+`connection` service answers 503. Checking only the loopback address is not an
+admission decision — any web page in the browser can reach 127.0.0.1. `/state` and
+`/logs` are gated too; they expose the whole settings object and read the log file
+off disk.
 
 The log is read through `GET /api/dsh-aupdate/logs?lines=N` only, with the count
 clamped between 1 and 1000. There is no write path: the page can look, not edit.

@@ -9,6 +9,25 @@
 > `package.json`（是拿前一个提交的状态发布的）。因此它们**没有对应的 git tag 与 Release**，
 > 也不在下面的 `## [x.y.z]` 列表里。要装请用 npm 版本号，或直接装 latest。
 
+## [1.0.0] — 2026-12-15
+
+适配 DSH `0.3.0-rc.2`：修复设置页整页 503 与 `plugin_updater` 工具结果被新宿主拒绝，并让装前兼容性判断真正对齐宿主的 semver 规则。
+
+### 修复
+
+- **设置页读不到设置、版本页空列表（后端路由全部 503）**：0.3 的 WebServer 已经在进入处理器前完成准入，并把 Peer 作为第三个参数（`(req, res, peer)`，匿名路由可为 `undefined`）传入。插件此前又调用一次 `connection.admit(req)`；连接服务内部的 `connection.authentication` 需要注入，而从动态 inject 作用域拿到的代理没有它，于是抛出 `without inject`，被 `admitRequest` 的 catch 统一变成 503。现在有宿主传来的第三参就直接沿用其准入结果（按参数是否传入判断，不按真假值），只有旧宿主不传第三参时才回退到 `admit` / `requestRejection`。四个 HTTP 路由都经这一处统一处理。
+- **`plugin_updater` 的 `status` 在新宿主上直接报 schema 错误**：`output.schema` 把 `updates` / `installed` / `skipped` 声明为 `string[]`，而 status 分支把 lastRun 里的 `{ name, from, to }` 原样返回，宿主报 `value.updates[0] must be a string` 并丢弃结果。现在与 check/update 一样映射成 `包名 旧版本 -> 新版本` 字符串；`reason` 也先按当前语言渲染，不再把 `{ code, args }` 塞进模板得到 `[object Object]`。
+- **HMR 把需要重启的改动误报为已热生效**：0.3 的 `hmr.reconcileProfile()` 用 `pending` 报告无法在本进程换掉的模块，仅看 `restartReason` 会把它当 `done`。现在 `pending` 非空返回 `restart`，新增原因 `reloadPending`，不再谎报已生效；`restartReason` 与 `warnings` 的原有优先级不变。
+- **装前兼容性预检与宿主判定不一致**：宿主用 `semver.satisfies(runtime, range, { includePrerelease: true })`。旧实现遇到 `||` 一律放行，也不支持连字符区间，且 `^`、`~` 的预发布边界与 npm 不同；`engines.dsh` 存在但为空时还会错误地退回 peer，多个 dsh peer 只看第一条。现在本机实现了与 npm semver 7.8 一致的展开与比较（OR、比较符、连字符、通配、`^`、`~`、`~>`、预发布、构建元数据），并按宿主规则：有 `engines.dsh`（包括空串/非法类型）就只看它，否则所有 `@deepseek-ai/dsh` / `@deepseek-ai/dsh-*` peer 都要满足，只有 peer 的三个 `workspace:` 写法等价当前运行时；无效 range 不再当作放行。版本列表标红、装前拦截、健康体检三处统一使用同一个判定函数。
+- 同步更新安装命令、源码版本与中英文指南的准入说明到 1.0.0。
+
+### 验证
+
+- 新增 31 例回归测试：覆盖新宿主三参（含 `undefined`）不再二次准入、旧宿主两参仍走 `admit`、拒绝回 401、`status` 输出符合 schema、`reason` 本地化、HMR 的 pending/restart/warning，以及 `||`、`^`、`~`、连字符、`engines.dsh` 独占、多 peer、`workspace:*` 等兼容性边界。
+- 本实现与 npm semver 7.8.1（`includePrerelease: true`）做了 4,240 例定向差分和 21,000 例随机差分，零不一致。
+- 在隔离的 DSH `0.3.0-rc.2` web profile 中实测：`GET /state`、`GET /logs`、`GET /versions`、`POST /state` 都从 503 恢复为 200，`dshVersion` 为 `0.3.0-rc.2`；真实镜像的 `dsh-ops@0.5.7`（OR 与预发布）被标为不兼容，`dsh-context@0.95.3` 被标为兼容。
+- 历史 24 个测试文件全部通过；`node --check index.js`、`node --check client.js`、`node tools/check-repository.mjs` 通过。
+
 ## [0.9.27] — 2026-12-09
 
 精简：去掉重复的下载入口与一段死代码，合并重复的路径行。

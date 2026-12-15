@@ -251,10 +251,16 @@ pnpm 换版本的顺序是「先删旧目录、再把新包 import 进去」。�
 日志只经由 `GET /api/dsh-aupdate/logs?lines=N` 读，参数夹在 1 到 1000 之间，
 不提供写入口——面板能看，但改不了日志。
 
-四个接口都要先过宿主的连接准入（`connection.admit` / 旧宿主的
-`requestRejection`），没通过就回 401/403，拿不到 `connection` 服务或它抛错时
-一律 503。不用「只认回环地址」这种判据：浏览器里任何网页都能向 127.0.0.1 发请求。
-`/state` 和 `/logs` 也照样要过，因为它们分别会吐全量设置和读磁盘上的日志文件。
+路由先由宿主 WebServer 按策略做认证和同源检查：DSH 0.2.2 起在调用处理器时把已准入的
+Peer 作为第三个参数传入，`/state`、`/logs`、`/notes`、`/versions` 都直接沿用这个结果。
+匿名路由的第三参可能是 `undefined`，所以按「参数是否传入」判断，而不是看它是否真值。
+新宿主上不要再去调 `connection.admit(req)`：0.3 的连接服务内部要读
+`connection.authentication`，从动态 inject 作用域拿到的代理没有注入它，会抛
+`without inject`，被我们的兜底当成 503，整页就只剩「后端路由没起来」。
+
+旧宿主不传第三个参数时才回退到 `connection.admit` / `requestRejection`：拒绝回 401/403，
+拿不到 `connection` 服务或它抛错时回 503。不用「只认回环地址」这种判据：浏览器里任何
+网页都能向 127.0.0.1 发请求；`/state` 会吐全量设置，`/logs` 会读磁盘日志，同样必须受保护。
 
 ## 版本管理
 

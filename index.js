@@ -392,6 +392,9 @@ function makeReasonTemplates(lang) {
     reloadDone: () => (zh ? '插件已换好，界面没重开' : 'Plugins swapped; page not reloaded'),
     reloadOff: () => (zh ? '装好了，热生效是关的，重启后生效' : 'Installed; in-place apply is off, applies after restart'),
     reloadCancelled: () => (zh ? '安装期间有子任务开跑，这一次不换代码' : 'A subagent started during install; not swapping code'),
+    reloadPending: (reason) => (zh
+      ? `有改动需要重启 DSH 后才生效（${reason}）`
+      : `Some changes will apply only after restarting DSH (${reason})`),
     rollbackRestart: () => (zh ? '回滚完成，重启后生效' : 'Rollback done; applies after restart'),
     lockHeld: (holder, age) => (zh
       ? `另一个进程正在装（${holder || '看不见持有者'}${typeof age === 'number' ? `，${age} 分钟前` : ''}）`
@@ -1442,58 +1445,185 @@ function dshVersion() {
   return null
 }
 
+const SEMVER_RANGE_TOKEN = /^(>=|<=|>|<|=|~>|~|\^)?[vV]?(\d+|[xX*])(?:\.(\d+|[xX*]))?(?:\.(\d+|[xX*]))?(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/u
+const SEMVER_PARTIAL = /^[vV]?(\d+|[xX*])(?:\.(\d+|[xX*]))?(?:\.(\d+|[xX*]))?(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/u
+const SEMVER_BUILD = /\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*/gu
+const semverRangeCache = new Map()
+
+function semverIsX(value) {
+  return value === undefined || value === null || value === '' || value === '*' || value === 'x' || value === 'X'
+}
+
 /**
- * 一个 range 是否接受这个版本。
+ * 把 npm range 的一个比较项展开成若干原始比较符。
  *
- * 只实现真正会遇到的那几种写法（比较符组合、^、~、裸版本号、x/星号）。遇到
- * 看不懂的（||、连字符区间、nested）一律放行：这套逻辑的用途是「提前拦住装不上
- * 的版本」，漏拦只是回到改造前的行为，误拦却会让一个本来能升的包永远不升。
+ * 这里必须在 includePrerelease 模式下工作：0.3 的兼容性闸门调用
+ * semver.satisfies(runtime, range, { includePrerelease: true })。旧实现遇到 `||`
+ * 直接放行，`^0.3` 的预发布边界又和 npm 不同，会把宿主拒绝的版本当成可用。
+ * 通配、波浪、脱字符和连字符的展开逐条对照 node-semver 7.8 的 replaceTildes /
+ * replaceCarets / replaceXRanges / hyphenReplace，保持同一套边界。
  */
+function semverExpandToken(token) {
+  const match = SEMVER_RANGE_TOKEN.exec(token)
+  if (match === null) return null
+  const op = match[1] === undefined ? '' : match[1]
+  const majorText = match[2]
+  const minorText = match[3]
+  const patchText = match[4]
+  const pre = match[5]
+  const major = Number(majorText)
+  const minor = Number(minorText)
+  const patch = Number(patchText)
+  const xMajor = semverIsX(majorText)
+  const xMinor = xMajor || semverIsX(minorText)
+  const xPatch = xMinor || semverIsX(patchText)
+  if (op === '^') {
+    if (xMajor) return ''
+    if (semverIsX(minorText)) return '>=' + majorText + '.0.0-0 <' + (major + 1) + '.0.0-0'
+    if (semverIsX(patchText)) {
+      if (majorText === '0') return '>=0.' + minorText + '.0-0 <0.' + (minor + 1) + '.0-0'
+      return '>=' + majorText + '.' + minorText + '.0-0 <' + (major + 1) + '.0.0-0'
+    }
+    const low = pre !== undefined
+      ? majorText + '.' + minorText + '.' + patchText + '-' + pre
+      : majorText + '.' + minorText + '.' + patchText + (major === 0 ? '-0' : '')
+    let high
+    if (major !== 0) high = (major + 1) + '.0.0-0'
+    else if (minor !== 0) high = '0.' + (minor + 1) + '.0-0'
+    else high = '0.0.' + (patch + 1) + '-0'
+    return '>=' + low + ' <' + high
+  }
+  if (op === '~' || op === '~>') {
+    if (xMajor) return ''
+    if (semverIsX(minorText)) return '>=' + majorText + '.0.0 <' + (major + 1) + '.0.0-0'
+    if (semverIsX(patchText)) return '>=' + majorText + '.' + minorText + '.0 <' + majorText + '.' + (minor + 1) + '.0-0'
+    const low = pre !== undefined
+      ? majorText + '.' + minorText + '.' + patchText + '-' + pre
+      : majorText + '.' + minorText + '.' + patchText
+    return '>=' + low + ' <' + majorText + '.' + (minor + 1) + '.0-0'
+  }
+  let gtlt = op
+  if (gtlt === '=' && xPatch) gtlt = ''
+  if (xMajor) {
+    if (gtlt === '>' || gtlt === '<') return '<0.0.0-0'
+    return ''
+  }
+  if (gtlt !== '' && xPatch) {
+    let nextMajor = major
+    let nextMinor = semverIsX(minorText) ? 0 : minor
+    if (gtlt === '>') {
+      gtlt = '>='
+      if (semverIsX(minorText)) { nextMajor += 1; nextMinor = 0 } else { nextMinor += 1 }
+    } else if (gtlt === '<=') {
+      gtlt = '<'
+      if (semverIsX(minorText)) nextMajor += 1
+      else nextMinor += 1
+    }
+    return gtlt + nextMajor + '.' + nextMinor + '.0-0'
+  }
+  if (semverIsX(minorText)) return '>=' + majorText + '.0.0-0 <' + (major + 1) + '.0.0-0'
+  if (semverIsX(patchText)) return '>=' + majorText + '.' + minorText + '.0-0 <' + majorText + '.' + (minor + 1) + '.0-0'
+  const full = pre !== undefined
+    ? majorText + '.' + minorText + '.' + patchText + '-' + pre
+    : majorText + '.' + minorText + '.' + patchText
+  return gtlt === '' ? full : gtlt + full
+}
+
+/** 连字符区间 `1.2 - 2.3`：展开成上下界；只处理独立的连字符区间。 */
+function semverExpandHyphen(clause) {
+  const at = clause.indexOf(' - ')
+  if (at < 0) return clause
+  const left = SEMVER_PARTIAL.exec(clause.slice(0, at).trim())
+  const right = SEMVER_PARTIAL.exec(clause.slice(at + 3).trim())
+  if (left === null || right === null) return null
+  const fMajor = left[1]
+  const fMinor = left[2]
+  const fPatch = left[3]
+  const fPre = left[4]
+  const tMajor = right[1]
+  const tMinor = right[2]
+  const tPatch = right[3]
+  const tPre = right[4]
+  let low = ''
+  if (!semverIsX(fMajor)) {
+    if (semverIsX(fMinor)) low = '>=' + fMajor + '.0.0-0'
+    else if (semverIsX(fPatch)) low = '>=' + fMajor + '.' + fMinor + '.0-0'
+    else if (fPre !== undefined) low = '>=' + fMajor + '.' + fMinor + '.' + fPatch + '-' + fPre
+    else low = '>=' + fMajor + '.' + fMinor + '.' + fPatch + '-0'
+  }
+  let high = ''
+  if (!semverIsX(tMajor)) {
+    if (semverIsX(tMinor)) high = '<' + (Number(tMajor) + 1) + '.0.0-0'
+    else if (semverIsX(tPatch)) high = '<' + tMajor + '.' + (Number(tMinor) + 1) + '.0-0'
+    else if (tPre !== undefined) high = '<=' + tMajor + '.' + tMinor + '.' + tPatch + '-' + tPre
+    else high = '<' + tMajor + '.' + tMinor + '.' + (Number(tPatch) + 1) + '-0'
+  }
+  return (low + ' ' + high).trim()
+}
+
+function semverParseRange(range) {
+  const text = String(range ?? '').trim()
+  const hit = semverRangeCache.get(text)
+  if (hit !== undefined) return hit
+  const sets = []
+  let ok = true
+  for (const rawClause of text.split('||')) {
+    let clause = rawClause.trim()
+    if (clause === '') { sets.push([]); continue }
+    clause = clause.replace(SEMVER_BUILD, '')
+    const hyphen = semverExpandHyphen(clause)
+    if (hyphen === null) { ok = false; break }
+    clause = hyphen.replace(/(>=|<=|>|<|=|~>|~|\^)\s+/gu, '$1')
+    const set = []
+    for (const token of clause.split(/\s+/u).filter(Boolean)) {
+      const expanded = semverExpandToken(token)
+      if (expanded === null) { ok = false; break }
+      for (const piece of expanded.split(/\s+/u).filter(Boolean)) set.push(piece)
+    }
+    if (!ok) break
+    sets.push(set)
+  }
+  const value = ok ? sets : null
+  if (semverRangeCache.size > 300) semverRangeCache.clear()
+  semverRangeCache.set(text, value)
+  return value
+}
+
+function semverComparatorMatches(comparator, version) {
+  const match = /^(>=|<=|>|<|=)?(.+)$/u.exec(comparator)
+  if (match === null) return false
+  const op = match[1] === undefined ? '=' : match[1]
+  const wanted = match[2]
+  if (parseVersion(wanted) === null) return false
+  const cmp = compareVersions(version, wanted)
+  if (cmp === null) return false
+  if (op === '>=') return cmp >= 0
+  if (op === '>') return cmp > 0
+  if (op === '<=') return cmp <= 0
+  if (op === '<') return cmp < 0
+  return cmp === 0
+}
+
 function satisfiesRange(range, version) {
   const text = String(range ?? '').trim()
   if (text === '') return true
+  // 读不到合法宿主版本时由调用方返回 null（未知），这里维持旧约定不误拦。
   if (parseVersion(version) === null) return true
-  if (text.includes('||')) return true
-  const parts = text.split(/\s+/u).filter(Boolean)
-  if (parts.length === 0) return true
-  for (const part of parts) if (!satisfiesOne(part, version)) return false
-  return true
+  const sets = semverParseRange(text)
+  // npm semver 对无效 range 返回 false；宿主也是这个结果，不能当成放行。
+  if (sets === null) return false
+  for (const set of sets) {
+    let ok = true
+    for (const comparator of set) {
+      if (!semverComparatorMatches(comparator, version)) { ok = false; break }
+    }
+    if (ok) return true
+  }
+  return false
 }
 
 function satisfiesOne(part, version) {
-  const match = /^(>=|<=|>|<|=|\^|~)?\s*(.+)$/u.exec(part)
-  if (match === null) return true
-  const op = match[1] ?? ''
-  const wantedRaw = match[2].trim()
-  const wanted = parseVersion(wantedRaw)
-  const got = parseVersion(version)
-  if (got === null) return true
-  // 1.x / 1.2.x / * 这类认不出完整版本号的，当通配处理。
-  if (wanted === null) return true
-  const cmp = compareVersions(version, wantedRaw)
-  if (cmp === null) return true
-  const [gotMajor, gotMinor] = got.core
-  const [wantMajor, wantMinor] = wanted.core
-  switch (op) {
-    case '>=': return cmp >= 0
-    case '>': return cmp > 0
-    case '<=': return cmp <= 0
-    case '<': return cmp < 0
-    case '=': return cmp === 0
-    case '^':
-      // ^0.2.1 → >=0.2.1 <0.3.0；^1.2.3 → >=1.2.3 <2.0.0
-      if (cmp < 0) return false
-      if (wantMajor > 0) return gotMajor === wantMajor
-      if (wantMinor > 0) return gotMajor === 0 && gotMinor === wantMinor
-      return gotMajor === 0 && gotMinor === 0 && wanted.core[2] === got.core[2]
-    case '~': return cmp >= 0 && gotMajor === wantMajor && gotMinor === wantMinor
-    default: {
-      const segments = wantedRaw.split('.').length
-      if (segments >= 3) return cmp === 0
-      if (segments === 2) return gotMajor === wantMajor && gotMinor === wantMinor
-      return gotMajor === wantMajor
-    }
-  }
+  return satisfiesRange(part, version)
 }
 
 /**
@@ -1508,17 +1638,60 @@ const DSH_PEER_PREFIX = '@deepseek-ai/dsh-'
 function dshRequirementOf(manifest) {
   if (manifest === null || typeof manifest !== 'object') return null
   const engines = manifest.engines
-  if (engines !== null && typeof engines === 'object' && typeof engines.dsh === 'string' && engines.dsh.trim() !== '') {
-    return { range: engines.dsh.trim().replace(/^workspace:/u, ''), from: 'engines.dsh' }
+  // 宿主规则：engines.dsh 存在就只看它（哪怕空串或类型不对）；没有才看 peer。
+  if (engines !== null && typeof engines === 'object' && Object.prototype.hasOwnProperty.call(engines, 'dsh')) {
+    const value = engines.dsh
+    const req = typeof value === 'string'
+      ? { range: value.trim(), from: 'engines.dsh' }
+      : { range: '', from: 'engines.dsh', invalid: true }
+    return { range: req.range, from: req.from, requirements: [req] }
   }
   const peers = manifest.peerDependencies
   if (peers === null || typeof peers !== 'object') return null
   const rank = (key) => (key === DSH_PEER ? 0 : key.startsWith(DSH_PEER_PREFIX) ? 1 : 2)
   const entries = Object.entries(peers)
-    .filter(([key, value]) => rank(key) < 2 && typeof value === 'string' && value !== '' && !value.startsWith('workspace:'))
+    .filter(([key]) => rank(key) < 2)
     .sort((a, b) => rank(a[0]) - rank(b[0]))
   if (entries.length === 0) return null
-  return { range: entries[0][1].trim(), from: 'peer ' + entries[0][0] }
+  const requirements = []
+  for (const [key, value] of entries) {
+    if (typeof value !== 'string') {
+      requirements.push({ range: '', from: 'peer ' + key, invalid: true })
+    } else if (value === 'workspace:^' || value === 'workspace:~' || value === 'workspace:*') {
+      // 宿主只对 peer 认这三个写法：等价于当前运行时版本，必满足。
+      requirements.push({ range: value, from: 'peer ' + key, workspace: true })
+    } else {
+      requirements.push({ range: value.trim(), from: 'peer ' + key })
+    }
+  }
+  // workspace: 三种 peer 写法宿主直接当成当前运行时，必满足；展示时只列真正
+  // 有约束的项，免得一行「要求 DSH workspace:*」把真正的范围藏在后面。
+  const active = requirements.filter((item) => item.workspace !== true)
+  const shown = active.length > 0 ? active : requirements
+  return {
+    range: shown.map((item) => item.range).join(' && '),
+    from: shown[0].from,
+    requirements,
+  }
+}
+
+/**
+ * 按宿主 evaluatePluginCompatibility 的规则算一个依赖是否满足：
+ * engines.dsh 存在时独占决定；否则所有 @deepseek-ai/dsh(-*) peer 都要满足。
+ * 空 range、非法 range 与 node-semver 一样都算不满足；workspace 三个 peer 写法除外。
+ * host 读不到时返回 null（未知，不拦）。
+ */
+function dshRequirementOk(need, host) {
+  if (need === null || need === undefined) return true
+  if (typeof host !== 'string' || parseVersion(host) === null) return null
+  const list = Array.isArray(need.requirements) ? need.requirements : [{ range: need.range }]
+  for (const req of list) {
+    if (req.workspace === true) continue
+    if (req.invalid === true) return false
+    const text = typeof req.range === 'string' ? req.range.trim() : ''
+    if (text === '' || !satisfiesRange(text, host)) return false
+  }
+  return true
 }
 
 const manifestCache = new Map()
@@ -1560,7 +1733,7 @@ async function compatOf(pkgName, version, registry) {
   }
   const need = dshRequirementOf(manifest)
   if (need === null) return null
-  return { ok: satisfiesRange(need.range, dsh), range: need.range, from: need.from, dsh }
+  return { ok: dshRequirementOk(need, dsh), range: need.range, from: need.from, dsh }
 }
 
 /**
@@ -1622,7 +1795,7 @@ async function publishedVersions(pkgName, registry, fresh = false) {
       version,
       // 宿主闸门读的是同一个字段，这里算出来的结论和它一致。
       need: need === null ? '' : need.range,
-      ok: need === null || dsh === null ? null : satisfiesRange(need.range, dsh),
+      ok: need === null || dsh === null ? null : dshRequirementOk(need, dsh),
       deprecated: typeof manifest?.deprecated === 'string' && manifest.deprecated !== '',
     })
   }
@@ -1814,7 +1987,7 @@ function dependencyFacts(profileDir) {
       name,
       version: typeof installed === 'string' ? installed : '',
       need: need === null ? '' : need.range,
-      ok: need === null || host === null ? null : satisfiesRange(need.range, host),
+      ok: need === null || host === null ? null : dshRequirementOk(need, host),
       present: existsSync(manifestPath),
       bad: badVersionOf(name, installed ?? '') !== null,
     })
@@ -3814,8 +3987,15 @@ async function hotApply(ctx, requiredBefore) {
       }
     }
     const warnings = Array.isArray(result?.warnings) ? result.warnings.map((item) => oneLine(item, 300)) : []
+    const pending = Array.isArray(result?.pending) ? result.pending : []
     const restartReason = typeof result?.restartReason === 'string' ? result.restartReason : null
     if (restartReason !== null) return { status: 'restart', reason: oneLine(restartReason, 400), warnings }
+    // 0.3 的 reconcileProfile 还会返回「需要重启才能换掉的模块」（pending）：
+    // 此时再报 done 就是谎报已热生效。宿主自己的插件管理也把 pending 当 restart。
+    if (pending.length > 0) {
+      const why = typeof pending[0]?.reason === 'string' ? pending[0].reason : 'module-comparison'
+      return { status: 'restart', reason: { code: 'reloadPending', args: [why] }, warnings }
+    }
     if (warnings.length > 0) return { status: 'blocked', reason: oneLine(warnings[0], 400), warnings }
     return { status: 'done', reason: { code: 'reloadDone' }, warnings }
   } catch (error) {
@@ -4348,9 +4528,13 @@ function registerTool(ctx, config) {
             if (seen === null) return { status: 'done', reason: renderReason({ code: 'neverRun' }, lang), checked: 0, updates: [], installed: [], reload: 'none' }
             return {
               status: seen.status,
-              reason: renderReason({ code: 'lastSummary', args: [seen.at, seen.reason || seen.status] }, lang),
+              // lastRun 的 updates 是 { name, from, to }，而 tools.register 的输出 schema
+              // 把这一项声明成 string[]；新宿主会按 schema 校验，原样返回对象会直接报
+              // 「value.updates[0] must be a string」并把工具结果丢弃。
+              // reason 同样要先渲染成文字，不能把 { code, args } 塞进模板。
+              reason: renderReason({ code: 'lastSummary', args: [seen.at, renderReason(seen.reason || seen.status, lang)] }, lang),
               checked: seen.checked,
-              updates: seen.updates,
+              updates: seen.updates.map((item) => item.name + ' ' + (item.from || '?') + ' -> ' + (item.to || '?')),
               installed: seen.installed,
               reload: seen.reload,
             }
@@ -4594,11 +4778,17 @@ function settingsSnapshot(config, ctxRef, lang) {
 function registerRoutes(scope, ctxRef) {
   const webServer = serviceOf(scope, 'webServer')
   if (webServer === null || typeof webServer.register !== 'function') return false
-  const handler = async (req, res) => {
+  // DSH 0.2.2 起 WebServer 在调用路由前完成准入，并把 Peer 作为第三个参数传进来
+  // （匿名路由上它可能是 undefined，所以用 arguments 个数判断，而不是 truthy）。
+  // 0.3 的 connection.admit() 内部要读 connection.authentication；从动态 inject
+  // 作用域取到的连接服务没有注入这个子服务，再调一次会抛 without inject，被
+  // admitRequest 的 catch 变成 503，整个设置页读到「后端路由没起来」。
+  // 因此宿主已经把关时直接相信它；老宿主不传第三个参数，仍走下面的兜底。
+  const handler = async (req, res, ...admittedByHost) => {
     try {
       // 先过宿主准入，再碰任何设置或文件。读接口也过：/state 里有全量设置，
       // /logs 会读磁盘上的日志文件，都不该由任意网页拿到。
-      if (admitRequest(scope, req, res)) return
+      if (admittedByHost.length === 0 && admitRequest(scope, req, res)) return
       const url = new URL(req.url ?? '/', 'http://localhost')
       const suffix = url.pathname.slice(ROUTE_PREFIX.length)
       const method = req.method ?? 'GET'
@@ -4948,7 +5138,7 @@ function registerRoutes(scope, ctxRef) {
   }
 }
 
-export { cleanBackupRoot, versionSnapshotRoot, backupRoot, exportsRoot, exportVersionSnapshot, deleteVersionSnapshot, deletePackageBackup, importVersionSnapshot, createVersionSnapshot, listVersionSnapshots, restoreVersionSnapshot, versionSnapshotFile, dataNameKeys, dataFilesOf, aupdateHome, restoreManifests, splitAnswers, policyRejectionOf, installBatch, installOne, compareVersions, upgradeVerdict, pickRollbackTarget, readHistory, historyPath, distTagFor, cliRunner, dependencyList, installedVersion, registryTags, hotApply, runCycle, settingsOf, readOverrides, writeOverrides, takeProfileLock, releaseProfileLock, sessionAgeMinutes, activityReasons, settingsSnapshot, snapshotProfile, snapshotRoot, pruneSnapshots, nextDelayMinutes, readLogTail, logPath, pruneAll, pruneHistory, pruneLog, conflictsOf, conflictKey, applyConflictIgnore, healthOf, backupPackage, listBackups, pidAlive, looksLikeManager, toolNamesOf, pruneBackupsByAge, repositoryOf, extractVersionNotes, releaseNotesOf }
+export { cleanBackupRoot, versionSnapshotRoot, backupRoot, exportsRoot, exportVersionSnapshot, deleteVersionSnapshot, deletePackageBackup, importVersionSnapshot, createVersionSnapshot, listVersionSnapshots, restoreVersionSnapshot, versionSnapshotFile, dataNameKeys, dataFilesOf, aupdateHome, restoreManifests, splitAnswers, policyRejectionOf, installBatch, installOne, compareVersions, satisfiesRange, dshRequirementOf, dshRequirementOk, upgradeVerdict, pickRollbackTarget, readHistory, historyPath, distTagFor, cliRunner, dependencyList, installedVersion, registryTags, hotApply, runCycle, settingsOf, readOverrides, writeOverrides, takeProfileLock, releaseProfileLock, sessionAgeMinutes, activityReasons, settingsSnapshot, snapshotProfile, snapshotRoot, pruneSnapshots, nextDelayMinutes, readLogTail, logPath, pruneAll, pruneHistory, pruneLog, conflictsOf, conflictKey, applyConflictIgnore, healthOf, backupPackage, listBackups, pidAlive, looksLikeManager, toolNamesOf, pruneBackupsByAge, repositoryOf, extractVersionNotes, releaseNotesOf }
 
 export function apply(ctx, config) {
   const ctxRef = { ctx, config }
@@ -5139,7 +5329,4 @@ export function apply(ctx, config) {
 
   writeLog('ready', [settings.intervalMinutes, settings.autoApply === true, settings.hotReload === true])
 }
-
-
-
 
