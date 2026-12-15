@@ -9,6 +9,25 @@
 > `package.json`（是拿前一个提交的状态发布的）。因此它们**没有对应的 git tag 与 Release**，
 > 也不在下面的 `## [x.y.z]` 列表里。要装请用 npm 版本号，或直接装 latest。
 
+## [1.0.4] — 2026-12-15
+
+修低版本宿主兜底的准入：先解包 Cordis traceable 代理，再以真实 connection 实例调用 `admit` / `requestRejection`。思路移植自 GitHub PR #3（AdekSisn215）。
+
+### 修复
+
+- **旧宿主兜底路径上 `connection.admit()` 可能因 traceable 代理抛 `without inject` 而回 503**：`serviceOf(scope, 'connection')` 经 `reflect.get` 拿到的是 Cordis 的 traceable 代理而非服务实例；宿主 0.2.3 起，代理的 `get` 会把 `authentication` 这类「名字恰好也是已注册服务」的属性读取转发到调用方 ctx，本插件没 inject `connection.authentication`，`admit.call(connection, req)` 内部读 `this.authentication` 就抛错，被 `admitRequest` 的 catch 收成 503。现在先 `propOf(connection, Symbol.for('cordis.original'))` 解包，得到对象/函数就以真实实例为 `this` 调用 `admit` 或 `requestRejection`；取不到、为 null 或 getter 抛错时退回原 `connection`，行为不变。
+- 说明：DSH 0.3 的主路径自 1.0.0 起已改为直接沿用宿主传入的第三参（不再二次调用 `admitRequest`），不受此问题影响；本次加固的是 handler 收不到第三参时走的兜底路径。权限语义未变：决定仍由宿主的 `connection.admit` 做出，无 connection、无可用方法、调用抛错一律 503，rejection 状态照常透传。
+- 导出 `admitRequest` 供测试直接调用。
+
+### 致谢
+
+- 感谢 GitHub PR #3 的作者 AdekSisn215 定位问题并给出 `Symbol.for('cordis.original')` 解包思路；该 PR 分支基于 0.9.27、与当前 main 冲突且版本号为已停用的 0.9.28，这里把核心改动移植到 1.0.3 之上。
+
+### 测试
+
+- 新增 `aupdate-104-test.mjs`（离线，不需要真实宿主）：traceable 代理下放行、拒绝 401 透传、非数字 rejection 回 403、普通对象不变、旧宿主 `requestRejection` 经代理、缺 connection 503、original 无准入方法 503、original getter 抛错回退 503、admit 抛错 503、original 为 null 回退 connection。
+- 全部 29 个测试文件通过；`node --check index.js`、`node --check client.js`、`tools/check-repository.mjs` 通过。
+
 ## [1.0.3] — 2026-12-15
 
 修整机快照漏插件：数据文件改为有界递归收集（只收能归属到已装插件的文件），并把 link:/file: 本地插件也记进快照。

@@ -4837,16 +4837,27 @@ function admitRequest(scope, req, res) {
     return true
   }
   if (connection === null) return write(503)
+  // Cordis 4 的 reflect.get 返回的是 traceable 代理，不是服务实例本身。宿主 0.2.3 起，
+  // 代理的 get 会把 authentication 这类「名字恰好也是已注册服务」的属性读取转发到调用方
+  // ctx；本插件没 inject connection.authentication，于是 connection.admit() 内部读
+  // this.authentication 会抛 without inject，被下面的 catch 收成 503。
+  // 先用 Cordis 官方的原始实例符号解包，再以真实实例为 this 调用准入；符号读不到、
+  // 值不是对象或宿主不给这个符号时退回 connection 原样调用，行为不变。
+  // （思路来自 GitHub PR #3，AdekSisn215；这里移植到当前版本。）
+  const original = propOf(connection, Symbol.for('cordis.original'))
+  const realConnection = original !== undefined && original !== null && (typeof original === 'object' || typeof original === 'function')
+    ? original
+    : connection
   let status
   try {
-    const admit = propOf(connection, 'admit')
+    const admit = propOf(realConnection, 'admit')
     if (typeof admit === 'function') {
-      const verdict = admit.call(connection, req)
+      const verdict = admit.call(realConnection, req)
       status = verdict && typeof verdict === 'object' ? verdict.rejection : undefined
     } else {
-      const reject = propOf(connection, 'requestRejection')
+      const reject = propOf(realConnection, 'requestRejection')
       if (typeof reject !== 'function') return write(503)
-      status = reject.call(connection, req)
+      status = reject.call(realConnection, req)
     }
   } catch {
     return write(503)
@@ -5361,7 +5372,7 @@ function registerRoutes(scope, ctxRef) {
   }
 }
 
-export { snapshotPackageRows, collectDataFiles, dataOwnerOf, dataHome, cleanBackupRoot, versionSnapshotRoot, backupRoot, exportsRoot, exportVersionSnapshot, deleteVersionSnapshot, deletePackageBackup, importVersionSnapshot, createVersionSnapshot, listVersionSnapshots, restoreVersionSnapshot, versionSnapshotFile, dataNameKeys, dataFilesOf, aupdateHome, restoreManifests, splitAnswers, policyRejectionOf, installBatch, installOne, compareVersions, satisfiesRange, dshRequirementOf, dshRequirementOk, upgradeVerdict, pickRollbackTarget, readHistory, historyPath, distTagFor, cliRunner, dependencyList, installedVersion, registryTags, hotApply, runCycle, settingsOf, readOverrides, writeOverrides, takeProfileLock, releaseProfileLock, sessionAgeMinutes, activityReasons, settingsSnapshot, snapshotProfile, snapshotRoot, pruneSnapshots, nextDelayMinutes, readLogTail, logPath, pruneAll, pruneHistory, pruneLog, conflictsOf, conflictKey, applyConflictIgnore, healthOf, backupPackage, listBackups, pidAlive, looksLikeManager, toolNamesOf, pruneBackupsByAge, repositoryOf, extractVersionNotes, releaseNotesOf }
+export { snapshotPackageRows, collectDataFiles, dataOwnerOf, dataHome, cleanBackupRoot, versionSnapshotRoot, backupRoot, exportsRoot, exportVersionSnapshot, deleteVersionSnapshot, deletePackageBackup, importVersionSnapshot, createVersionSnapshot, listVersionSnapshots, restoreVersionSnapshot, versionSnapshotFile, dataNameKeys, dataFilesOf, aupdateHome, restoreManifests, splitAnswers, policyRejectionOf, installBatch, installOne, compareVersions, satisfiesRange, dshRequirementOf, dshRequirementOk, upgradeVerdict, pickRollbackTarget, readHistory, historyPath, distTagFor, cliRunner, dependencyList, installedVersion, registryTags, hotApply, runCycle, settingsOf, readOverrides, writeOverrides, takeProfileLock, releaseProfileLock, sessionAgeMinutes, activityReasons, settingsSnapshot, snapshotProfile, snapshotRoot, pruneSnapshots, nextDelayMinutes, readLogTail, logPath, pruneAll, pruneHistory, pruneLog, conflictsOf, conflictKey, applyConflictIgnore, healthOf, backupPackage, listBackups, pidAlive, looksLikeManager, toolNamesOf, pruneBackupsByAge, repositoryOf, extractVersionNotes, releaseNotesOf, admitRequest }
 
 export function apply(ctx, config) {
   const ctxRef = { ctx, config }

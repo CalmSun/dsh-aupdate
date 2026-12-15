@@ -12,7 +12,7 @@ body:
     attributes:
       label: dsh-aupdate 版本
       description: `dsh plugin --profile <profile> list` 里的版本号
-      placeholder: 1.0.3
+      placeholder: 1.0.4
     validations:
       required: true
   - type: input
