@@ -87,6 +87,10 @@ node tools/check-repository.mjs
 
 图表由外部服务按真实星标数据生成，可能缓存或暂时不可用。
 
+## 贡献者
+
+- [AdekSisn215](https://github.com/AdekSisn215)：定位了旧宿主上 Cordis traceable 代理导致 `connection.admit()` 抛 `without inject` 的 503 问题，并给出 `Symbol.for('cordis.original')` 解包方案（[PR #3](https://github.com/CalmSun/dsh-aupdate/pull/3)，已随 1.0.4 落地）。
+
 ## 许可
 
 [LICENSE](LICENSE) · MIT
