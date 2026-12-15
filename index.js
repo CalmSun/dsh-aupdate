@@ -2629,10 +2629,167 @@ function pruneVersionSnapshots() {
 }
 
 /**
+ * 快照要记的包：profile 声明的所有已装依赖，包括 link:/file:/workspace:/portal: 这类本地插件。
+ *
+ * dependencyFacts 会把它们过滤掉——那是判断「能不能从 registry 更新」用的，对快照不适用：
+ * 本地插件同样装着、同样有版本、同样有数据，漏掉它们会让整机快照缺一块。
+ * 本地插件没有 registry 版本可装，所以条目里带上 spec，恢复时按它跳过并单独告诉用户。
+ */
+function snapshotPackageRows(profileDir) {
+  const manifest = readJson(join(profileDir, 'package.json'))
+  const deps = manifest?.dependencies
+  if (deps === null || typeof deps !== 'object') return []
+  const rows = []
+  for (const [pkgName, spec] of Object.entries(deps)) {
+    if (typeof spec !== 'string') continue
+    if (!NPM_NAME_RE.test(pkgName)) continue
+    const manifestPath = join(profileDir, 'node_modules', pkgName, 'package.json')
+    if (!existsSync(manifestPath)) continue
+    const local = readJson(manifestPath)
+    const version = typeof local?.version === 'string' ? local.version.trim() : ''
+    if (parseVersion(version) === null) continue
+    const isLocal = /^(link|file|workspace|portal):/iu.test(spec)
+    rows.push(isLocal ? { name: pkgName, version, spec } : { name: pkgName, version })
+  }
+  return rows
+}
+
+// 数据目录名和包名对不上的常见插件：只用于把文件归属到某个包（显示用）。
+// 认不出归属的文件不收：它们可能是宿主凭据、未安装插件的旧数据或别的集成配置。
+const DATA_ALIASES = {
+  'dsh-mneme': ['memory'],
+  'dsh-providers-hub': ['jet-hub'],
+  'dsh-connect-workbuddy': ['workbuddy-vault'],
+  'dsh-cost-meter': ['cost-meter', 'dsh-usage'],
+  'dsh-bloom-theme': ['skins', 'skin-center'],
+  'dshmarket': ['dsh-market'],
+  'dsh-skill-market': ['skill-market'],
+  'dsh-plugin-aitoearn': ['eac-plugin-suite'],
+  'dsh-bridge-browser': ['dsh-browser'],
+  'dsh-our-free-model': ['our-free-model'],
+}
+
+// 不扫的顶层目录：宿主运行时、会话、缓存、体积巨大的目录，与「插件数据」无关。
+const DATA_SKIP_TOP = new Set([
+  'profiles', 'plugins', 'bot', 'sessions', 'attachments', 'cache', 'logs',
+  'browser-sessions', 'browser-extension', 'doubao-browser-profile', 'dsh-browser',
+  'cloudflare-run', 'cloudflared', 'dsh-runtimes', 'extension-dev', 'web-login',
+  'win-bash', 'zeronews-run', 'surfcore', 'tailcat', 'remote-web-ui-registry', 'skills',
+])
+// 任何层级都不进的目录：会话、依赖、临时目录；名字里带 cache 的（cache、
+// cache-warmup、session_projcache、overview-cache.v3…）一律当缓存跳过。
+const DATA_SKIP_ANY = new Set(['node_modules', '.git', 'tmp', 'logs', 'sessions'])
+const isSkippedDir = (lower) => DATA_SKIP_ANY.has(lower) || lower.includes('cache')
+// 凭据/密钥类文件名：整机快照可以被导出、拷贝，不能把令牌、密码、设备凭据打包进去。
+const DATA_SECRET_NAME = /credential|secret|password|passwd|cookie|relay/iu
+// 目录最多下钻几层：storages/@scope/pkg/data/file.json 是 4 层目录 + 文件。
+const DATA_MAX_DEPTH = 5
+
+/** 按路径里的目录段猜一个文件属于哪个包；认不出返回空串。 */
+function dataOwnerOf(relPath, keysByPkg) {
+  const segments = String(relPath).toLowerCase().split('/')
+  for (const segment of segments) {
+    for (const [pkg, keys] of keysByPkg) {
+      if (keys.some((key) => segment === key || segment.startsWith(key + '.') || segment.startsWith(key + '-') || segment.startsWith(key + '_'))) return pkg
+    }
+  }
+  return ''
+}
+
+/**
+ * 收集 ~/.dsh 下所有插件数据文件。
+ *
+ * 以前只按「顶层条目名 == 包名归一后的短名」找，实测漏得多：
+ *  - 目录名与包名对不上：dsh-mneme → memory/、dsh-providers-hub → jet-hub/、
+ *    dsh-connect-workbuddy → workbuddy-vault/、dsh-email → data/dsh-email/；
+ *  - 藏在别的目录下：dsh-cost-meter → storages/cost-meter/、
+ *    @montersy123/dsh-skill-market → storages/@montersy123/dsh-skill-market/data/。
+ * 所以改成：在 ~/.dsh 里做有界递归（跳过会话、缓存、运行时等大目录，以及
+ * 点文件与凭据类文件），把能按名字或别名归属到已装插件的配置/状态类小文件
+ * 收进来。认不出归属的不收：实测那里面是宿主自己的凭据（.credentials.yaml、
+ * relay*.json）、未安装插件留下的旧数据（our-free-model/ 等）与别的集成配置
+ * （integrations/），不是「已装插件的数据」，不该被打包进快照。
+ */
+function collectDataFiles(rootDir, packages) {
+  const files = []
+  const counts = new Map()
+  const totals = new Map()
+  let total = 0
+  const keysByPkg = []
+  for (const item of packages) {
+    const short = String(item.name).split('/').pop().toLowerCase()
+    const keys = new Set(dataNameKeys(item.name))
+    for (const alias of DATA_ALIASES[short] ?? []) keys.add(alias)
+    keysByPkg.push([item.name, [...keys]])
+  }
+  const walk = (dir, relDir, depth) => {
+    let entries = []
+    try {
+      entries = readdirSync(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      const name = String(entry.name)
+      const lower = name.toLowerCase()
+      if (SELF_ENTRIES.has(name) || lower.startsWith('dsh-aupdate-snapshot-')) continue
+      // 点文件/点目录（.credentials.yaml、.codearts-*、.workbuddy-*、.git…）是宿主凭据与内部状态，不收。
+      if (name.startsWith('.')) continue
+      // 凭据/密钥类文件（relay*.json、*credential*、*secret*…）不收：快照可以被导出、拷贝。
+      if (DATA_SECRET_NAME.test(name)) continue
+      const rel = relDir === '' ? name : relDir + '/' + name
+      if (entry.isDirectory()) {
+        if (depth >= DATA_MAX_DEPTH) continue
+        if (depth === 0 && DATA_SKIP_TOP.has(lower)) continue
+        if (isSkippedDir(lower)) continue
+        // cost-meter 的逐次调用明细目录：动辄上千个文件，不是配置。
+        if (lower.startsWith('ledger.json.')) continue
+        walk(join(dir, name), rel, depth + 1)
+        continue
+      }
+      if (!entry.isFile()) continue
+      if (lower.endsWith('.tmp') || lower.endsWith('.bak')) continue
+      // 缓存文件（registry-cache.json 之类）也不是插件数据。
+      if (lower.includes('cache')) continue
+      const dot = name.lastIndexOf('.')
+      if (dot < 0) continue
+      if (!DATA_EXTS.has(lower.slice(dot))) continue
+      // 只收能归属到已装插件的数据：~/.dsh 里还有宿主自己的凭据、未安装插件
+      // 留下的旧数据、别的集成配置……它们不属于「已装插件的数据」。
+      const pkg = dataOwnerOf(rel, keysByPkg)
+      if (pkg === '') continue
+      const full = join(dir, name)
+      let info
+      try {
+        info = statSync(full)
+      } catch {
+        continue
+      }
+      if (info.size > DATA_MAX_FILE) continue
+      const used = totals.get(pkg) ?? 0
+      if (used + info.size > DATA_MAX_PLUGIN) continue
+      if (total + info.size > DATA_MAX_SNAPSHOT) return
+      let data = ''
+      try {
+        data = readFileSync(full).toString('base64')
+      } catch {
+        continue
+      }
+      files.push({ pkg, path: rel, bytes: info.size, data })
+      total += info.size
+      totals.set(pkg, used + info.size)
+      counts.set(pkg, (counts.get(pkg) ?? 0) + 1)
+    }
+  }
+  walk(rootDir, '', 0)
+  return { files, counts }
+}
+
+/**
  * 拍一张版本快照。
  *
- * 只记「目录在盘上、且有可解析版本号」的包：缺失的包装回去没有意义，
- * 写进清单反而会让恢复时去装一个本来就不该存在的依赖。
+ * 记下 profile 里所有已装插件（含 link:/file: 本地插件），以及 ~/.dsh 下能收到的
+ * 插件数据文件、profile 的整份 cordis.patch.yml。
  */
 function createVersionSnapshot(ctxRef, note = '') {
   const profileDir = profileDirOf(ctxRef.ctx)
@@ -2643,26 +2800,14 @@ function createVersionSnapshot(ctxRef, note = '') {
   try {
     patchText = readFileSync(cordisPatchPath(profileDir), 'utf8')
   } catch {}
-  const packages = []
-  const dataFiles = []
-  let dataTotal = 0
-  for (const row of dependencyFacts(profileDir)) {
-    if (row.present !== true) continue
-    const version = typeof row.version === 'string' ? row.version.trim() : ''
-    if (parseVersion(version) === null) continue
-    const item = { name: row.name, version }
-    const found = dataFilesOf(rootDir, row.name)
-    if (found.files.length > 0 && dataTotal < DATA_MAX_SNAPSHOT) {
-      item.dataCount = found.files.length
-      for (const file of found.files) {
-        if (dataTotal + file.bytes > DATA_MAX_SNAPSHOT) break
-        dataFiles.push({ pkg: row.name, path: file.path, bytes: file.bytes, data: file.data })
-        dataTotal += file.bytes
-      }
-    }
-    packages.push(item)
-  }
+  const packages = snapshotPackageRows(profileDir)
   if (packages.length === 0) return { ok: false, reason: { code: 'snapshotEmpty' } }
+  const collected = collectDataFiles(rootDir, packages)
+  for (const item of packages) {
+    const count = collected.counts.get(item.name) ?? 0
+    if (count > 0) item.dataCount = count
+  }
+  const dataFiles = collected.files
   const id = new Date().toISOString().replace(/[:.]/gu, '-')
   const file = versionSnapshotFile(id)
   if (file === null) return { ok: false, reason: { code: 'snapshotFailed' } }
@@ -2706,10 +2851,12 @@ function cordisPatchPath(profileDir) {
 
 // 数据文件：只收小体积的文本/配置类文件。二进制大文件（数据库、缓存）不收，
 // 否则一张快照能到几百 MB，备份本身就变成负担。
-const DATA_EXTS = new Set(['.json', '.jsonl', '.yaml', '.yml', '.ini', '.conf', '.cfg', '.txt'])
-const DATA_MAX_FILE = 256 * 1024
-const DATA_MAX_PLUGIN = 2 * 1024 * 1024
-const DATA_MAX_SNAPSHOT = 16 * 1024 * 1024
+const DATA_EXTS = new Set(['.json', '.jsonl', '.yaml', '.yml', '.ini', '.conf', '.cfg', '.txt', '.md'])
+// 放宽到 4MB/文件、8MB/包、32MB/快照：真实数据里有 2.2MB 的 cost-meter 账本、
+// 近 1MB 的 mneme 记忆 md；仍然挡掉 memory.db（150MB）这类大二进制。
+const DATA_MAX_FILE = 4 * 1024 * 1024
+const DATA_MAX_PLUGIN = 8 * 1024 * 1024
+const DATA_MAX_SNAPSHOT = 32 * 1024 * 1024
 
 /** 包名归一成几个可匹配的短名：dsh-open-market → open-market / openmarket / market。 */
 function dataNameKeys(pkgName) {
@@ -2962,15 +3109,25 @@ async function restoreVersionSnapshot(ctxRef, id, options = {}) {
   const runner = cliRunner()
   if (runner === null) return { ok: false, reason: { code: 'noCli' } }
   // 先算差异：已经在目标版本上的包不进计划。
+  // 本地插件（link:/file:/workspace:/portal:）不走 npm：记下来单独告诉用户，不尝试安装。
   const plan = []
+  const localSkipped = []
+  const manifest = readJson(join(profileDir, 'package.json'))
+  const deps = manifest?.dependencies ?? {}
   for (const item of snapshot.packages) {
     const name = typeof item?.name === 'string' ? item.name : ''
     const version = typeof item?.version === 'string' ? item.version : ''
     if (name === '' || parseVersion(version) === null) continue
+    const spec = typeof item?.spec === 'string' ? item.spec : (typeof deps[name] === 'string' ? deps[name] : '')
+    if (/^(link|file|workspace|portal):/iu.test(spec)) {
+      localSkipped.push({ name, version, spec })
+      continue
+    }
     const current = installedVersion(profileDir, name, null)
     if (current === version) continue
     plan.push({ name, version, from: typeof current === 'string' ? current : '' })
   }
+  const localNames = localSkipped.map((row) => row.name)
   const patchText = typeof snapshot.cordisPatch === 'string' ? snapshot.cordisPatch : ''
   const dataFiles = Array.isArray(snapshot.data) ? snapshot.data : []
   const restoreConfig = body?.restoreConfig !== false
@@ -2978,7 +3135,7 @@ async function restoreVersionSnapshot(ctxRef, id, options = {}) {
   if (plan.length === 0 && !(restoreConfig && patchText !== '') && !(restoreData && dataFiles.length > 0)) {
     writeLog('snapshotRestoreNoop', [String(id ?? '')])
     // 形状要和正常返回一致：调用方按固定字段读数，缺字段会读成 undefined。
-    return { ok: true, id, changed: 0, applied: 0, failed: 0, configBytes: 0, data: 0, reload: 'skipped' }
+    return { ok: true, id, changed: 0, applied: 0, failed: 0, configBytes: 0, data: 0, reload: 'skipped', localSkipped: localNames }
   }
   const lock = takeProfileLock(profileDir, new Date())
   if (!lock.ok) return { ok: false, reason: lock.reason }
@@ -3062,6 +3219,8 @@ async function restoreVersionSnapshot(ctxRef, id, options = {}) {
       data: dataRestored,
       reload: reload?.status ?? 'off',
       results,
+      // 本地插件原样留在磁盘上、不走 npm 重装；界面据此提示用户。
+      localSkipped: localNames,
     }
   } finally {
     releaseProfileLock(lock)
@@ -5202,7 +5361,7 @@ function registerRoutes(scope, ctxRef) {
   }
 }
 
-export { dataHome, cleanBackupRoot, versionSnapshotRoot, backupRoot, exportsRoot, exportVersionSnapshot, deleteVersionSnapshot, deletePackageBackup, importVersionSnapshot, createVersionSnapshot, listVersionSnapshots, restoreVersionSnapshot, versionSnapshotFile, dataNameKeys, dataFilesOf, aupdateHome, restoreManifests, splitAnswers, policyRejectionOf, installBatch, installOne, compareVersions, satisfiesRange, dshRequirementOf, dshRequirementOk, upgradeVerdict, pickRollbackTarget, readHistory, historyPath, distTagFor, cliRunner, dependencyList, installedVersion, registryTags, hotApply, runCycle, settingsOf, readOverrides, writeOverrides, takeProfileLock, releaseProfileLock, sessionAgeMinutes, activityReasons, settingsSnapshot, snapshotProfile, snapshotRoot, pruneSnapshots, nextDelayMinutes, readLogTail, logPath, pruneAll, pruneHistory, pruneLog, conflictsOf, conflictKey, applyConflictIgnore, healthOf, backupPackage, listBackups, pidAlive, looksLikeManager, toolNamesOf, pruneBackupsByAge, repositoryOf, extractVersionNotes, releaseNotesOf }
+export { snapshotPackageRows, collectDataFiles, dataOwnerOf, dataHome, cleanBackupRoot, versionSnapshotRoot, backupRoot, exportsRoot, exportVersionSnapshot, deleteVersionSnapshot, deletePackageBackup, importVersionSnapshot, createVersionSnapshot, listVersionSnapshots, restoreVersionSnapshot, versionSnapshotFile, dataNameKeys, dataFilesOf, aupdateHome, restoreManifests, splitAnswers, policyRejectionOf, installBatch, installOne, compareVersions, satisfiesRange, dshRequirementOf, dshRequirementOk, upgradeVerdict, pickRollbackTarget, readHistory, historyPath, distTagFor, cliRunner, dependencyList, installedVersion, registryTags, hotApply, runCycle, settingsOf, readOverrides, writeOverrides, takeProfileLock, releaseProfileLock, sessionAgeMinutes, activityReasons, settingsSnapshot, snapshotProfile, snapshotRoot, pruneSnapshots, nextDelayMinutes, readLogTail, logPath, pruneAll, pruneHistory, pruneLog, conflictsOf, conflictKey, applyConflictIgnore, healthOf, backupPackage, listBackups, pidAlive, looksLikeManager, toolNamesOf, pruneBackupsByAge, repositoryOf, extractVersionNotes, releaseNotesOf }
 
 export function apply(ctx, config) {
   const ctxRef = { ctx, config }

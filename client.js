@@ -204,6 +204,7 @@ window.__ModuleLoader__.load({
         snapshotRestore: '恢复到这套快照',
         snapshotRestoreConfirm: '确认恢复？会覆盖版本、配置与数据',
         snapshotRestoreDone: '版本恢复 {ok} 个（失败 {bad}），配置 {c} 条，数据 {d} 个文件',
+        snapshotLocalSkipped: '本地插件不走 npm，未重装：{names}',
         snapshotRestoreNoop: '当前状态已与这份快照一致，没有需要恢复的',
         snapshotRestoreFail: '恢复失败',
         snapshotLegacy: '旧快照：只有版本清单',
@@ -504,6 +505,7 @@ window.__ModuleLoader__.load({
         snapshotRestore: 'Restore this snapshot',
         snapshotRestoreConfirm: 'Restore? This overwrites versions, config and data',
         snapshotRestoreDone: 'Versions {ok} (failed {bad}), {c} config entries, {d} data files',
+        snapshotLocalSkipped: 'Local plugins are not reinstalled via npm: {names}',
         snapshotRestoreNoop: 'Everything already matches this snapshot',
         snapshotRestoreFail: 'Restore failed',
         snapshotLegacy: 'Older snapshot: versions only',
@@ -2417,10 +2419,14 @@ window.__ModuleLoader__.load({
             body: JSON.stringify({ id }),
           })
           const payload = await response.json().catch(() => null)
+          // 本地插件（link:/file:）不走 npm，宿主会在结果里列出跳过的名字。
+          const localNote = Array.isArray(payload?.localSkipped) && payload.localSkipped.length > 0
+            ? ' · ' + T.snapshotLocalSkipped.replace('{names}', payload.localSkipped.join('、'))
+            : ''
           if (!response.ok) {
             setHint(T.snapshotRestoreFail + (payload?.reason ? ' · ' + payload.reason : ''))
           } else if ((payload?.changed ?? 0) === 0) {
-            setHint(T.snapshotRestoreNoop)
+            setHint(T.snapshotRestoreNoop + localNote)
           } else {
             setHint(T.snapshotRestoreDone
               .replace('{ok}', String(payload?.applied ?? 0))
@@ -2428,7 +2434,7 @@ window.__ModuleLoader__.load({
               .replace('{c}', (payload?.configBytes ?? 0) > 0
                 ? T.snapshotConfigYes.replace('{k}', String(Math.max(1, Math.round(payload.configBytes / 1024))))
                 : T.snapshotConfigNo)
-              .replace('{d}', String(payload?.data ?? 0)))
+              .replace('{d}', String(payload?.data ?? 0)) + localNote)
           }
           if (typeof props.onReload === 'function') await props.onReload()
         } catch {

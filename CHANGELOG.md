@@ -9,6 +9,34 @@
 > `package.json`（是拿前一个提交的状态发布的）。因此它们**没有对应的 git tag 与 Release**，
 > 也不在下面的 `## [x.y.z]` 列表里。要装请用 npm 版本号，或直接装 latest。
 
+## [1.0.3] — 2026-12-15
+
+修整机快照漏插件：数据文件改为有界递归收集（只收能归属到已装插件的文件），并把 link:/file: 本地插件也记进快照。
+
+### 修复
+
+- **数据文件漏掉一批插件**：以前只按「`~/.dsh` 顶层条目名 == 包名归一后的短名」匹配。实测很多插件的数据目录名与包名对不上（`dsh-mneme` → `memory/`、`dsh-providers-hub` → `jet-hub/`、`dsh-connect-workbuddy` → `workbuddy-vault/`、`dsh-email` → `data/dsh-email/`、`dsh-cost-meter` → `storages/cost-meter/`、`@montersy123/dsh-skill-market` → `storages/@montersy123/dsh-skill-market/data/`），这些插件的数据全被漏掉。现在 `collectDataFiles()` 在 `~/.dsh` 下做有界递归（最多 5 层，跳过 `profiles/plugins/sessions/attachments/cache/logs/...` 等运行时与大目录，跳过任何层级的 `cache/node_modules/tmp` 与 `ledger.json.*` 明细目录），把 `.json/.jsonl/.yaml/.yml/.ini/.conf/.cfg/.txt/.md` 的小文件都收进快照。
+- **归属与范围**：按包名短名或别名表（`DATA_ALIASES`）认出归属的才收，记到对应包名下并计入 `dataCount`；认不出归属的一律不收——实测那里面是宿主自己的凭据（`.credentials.yaml`、`relay*.json`）、未安装插件留下的旧数据（`our-free-model/` 等）与别的集成配置（`integrations/`），不是「已装插件的数据」。
+- **本地插件（`link:` / `file:` / `workspace:` / `portal:`）被漏出快照清单**：`dependencyFacts` 为可更新性过滤了它们，快照却因此漏掉。新增 `snapshotPackageRows()`：profile 声明的所有已装依赖都记，本地插件条目附带 `spec`。恢复时本地插件不走 npm（`pnpm add pkg@版本` 对它们没有意义），记入 `localSkipped` 并在界面提示「本地插件不走 npm，未重装」。
+
+### 限额调整
+
+- 单文件 256KB → 4MB、单包 2MB → 8MB、单张快照 16MB → 32MB：真实数据里有 2.2MB 的 cost-meter 账本、近 1MB 的 mneme 记忆 md。`memory.db`（150MB）这类大二进制仍被文件上限挡掉，不会进快照。
+- `DATA_EXTS` 增加 `.md`（mneme 的 `memory/*.md` 是文本记忆）。
+
+### 仍不收的
+
+- `memory/memory.db`（SQLite，约 150MB）、`data/dsh-email/contacts-v2.sqlite3` 等二进制数据库；`skills/`、`sessions/`、`attachments/`、浏览器配置、运行时等大目录。
+- 任意层级名字带 `cache` 的目录与文件（`jet-hub/cache`、`storages/session_projcache`、`overview-cache.v3`、`registry-cache.json`…）与任意层级的 `sessions/`——实测 `storages/session_projcache/sessions/` 有 289 个会话缓存文件、约 13.5MB，不能当插件数据收。
+- 无归属的文件：未安装插件的旧数据（`our-free-model/`、`channel-pack/` 等）、别的集成配置（`integrations/`）与宿主凭据。
+- **注意**：归属到已装插件的文件按原样收进快照，其中可能包含插件自己的登录令牌或用户内容（如 dsh-connect-workbuddy 的 `workbuddy-vault/` 含 accessToken/refreshToken，dsh-easyrewrite 的 `EasyRewrited_Sessions/` 是会话改写记录，dsh-free-search 的 `free-search-payloads.json` 是工具载荷）。快照与导出的 JSON 是明文，请自行妥善保管。
+- 点文件/点目录（`.credentials.yaml`、`.codearts-*`、`.workbuddy-*`…）与文件名含 `credential/secret/password/passwd/cookie/relay` 的凭据类文件——整机快照可以被导出、拷贝，不能把令牌与密码打包进去。
+- `*.tmp` / `*.bak` 临时与备份副本。
+
+### 测试
+
+- 新增 `aupdate-103-test.mjs`：覆盖本地插件进清单并带 spec、恢复时列入 `localSkipped` 而不尝试 npm 安装、别名与嵌套目录的数据归属、无归属文件（`mystery-dir`、`our-free-model`、`integrations`）被排除、顶层与嵌套的 `sessions/`/缓存目录与缓存文件（`storages/session_projcache/sessions/`、`overview-cache.v3`、`registry-cache.json`）、点文件与凭据类文件、自身落盘、`.tmp` 被排除。
+
 ## [1.0.2] — 2026-12-15
 
 修整机快照的数据目录错位：配置了备份目录之后，快照收不到真正的 ~/.dsh 插件数据，恢复也会写错位置；另修若干边界问题。
