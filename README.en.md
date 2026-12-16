@@ -42,7 +42,7 @@ https://github.com/CalmSun/dsh-aupdate
 Or from the command line for a profile you control:
 
 ```sh
-dsh plugin --profile desktop add dsh-aupdate@1.0.4
+dsh plugin --profile desktop add dsh-aupdate@1.0.5
 ```
 
 Restart DSH once afterwards (the host half loads on the next generation); then change settings from the `dsh-aupdate` row in the plugins page. The plugin queues itself last so it cannot swap itself out mid-update.
@@ -51,7 +51,7 @@ Restart DSH once afterwards (the host half loads on the next generation); then c
 
 | Item | Current source of truth |
 | --- | --- |
-| Source version | `1.0.4` · see [package.json](package.json) |
+| Source version | `1.0.5` · see [package.json](package.json) |
 | Distribution | `npm` · [Releases](https://github.com/CalmSun/dsh-aupdate/releases) |
 | Declared DSH range | `engines.dsh: >=0.2.0-rc.1` |
 | Host tested this release | DSH `0.3.0-rc.2` (isolated profile and desktop profile) |

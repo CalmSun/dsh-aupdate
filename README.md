@@ -42,7 +42,7 @@ https://github.com/CalmSun/dsh-aupdate
 或者用命令行装到指定的 profile：
 
 ```sh
-dsh plugin --profile desktop add dsh-aupdate@1.0.4
+dsh plugin --profile desktop add dsh-aupdate@1.0.5
 ```
 
 装完重启 DSH 一次（宿主半边需要新一世代才加载），之后在插件页 `dsh-aupdate` 那一行里改设置。
@@ -52,7 +52,7 @@ dsh plugin --profile desktop add dsh-aupdate@1.0.4
 
 | 项目 | 当前依据 |
 | --- | --- |
-| 源码版本 | `1.0.4` · 以 [package.json](package.json) 为准 |
+| 源码版本 | `1.0.5` · 以 [package.json](package.json) 为准 |
 | 分发方式 | `npm` · [Releases](https://github.com/CalmSun/dsh-aupdate/releases) |
 | DSH 兼容声明 | `engines.dsh: >=0.2.0-rc.1` |
 | 本轮实测宿主 | DSH `0.3.0-rc.2`（隔离 profile 与桌面 profile） |

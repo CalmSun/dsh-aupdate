@@ -9,6 +9,36 @@
 > `package.json`（是拿前一个提交的状态发布的）。因此它们**没有对应的 git tag 与 Release**，
 > 也不在下面的 `## [x.y.z]` 列表里。要装请用 npm 版本号，或直接装 latest。
 
+## [1.0.5] — 2026-12-16
+
+界面动效与加载体验打磨、轮询与渲染的性能优化，并修两处小问题。所有动效只改 `transform` / `opacity` / 颜色，不触发布局，且完整支持 `prefers-reduced-motion`。
+
+### 界面与动效
+
+- **拨动开关**：设置卡片里的开关从原生 `accent-color` 复选框换成自绘的胶囊轨道 + 圆形滑块，滑块走 spring 曲线平移；原生 `checkbox` 仍作透明的可访问性载体，保留 Tab / 空格 / 读屏语义与 `focus-visible` 描边。
+- **运行进度条**：`/state` 的 `progress` 有值时，在「上一次」卡片里显示进度条——安装阶段按 `index/total` 显示确定进度并平滑过渡，生效（applying）阶段显示不确定滑条；保留原文字徽标，并补上 `role="progressbar"` 与 `aria-valuenow`。
+- **加载骨架**：自动更新卡片首次加载、日志刷新、版本管理首屏（包列表、更新记录等）改为闪光骨条占位，不再先闪「…」「暂无记录」再被数据顶掉；版本页用 `loaded` 标志门控，请求失败后仍显示空态而不是永久骨架。
+- **入场与微交互**：标题与卡片依次轻量上浮入场；标题左侧加渐变竖条；卡片悬停描边加深并带一层很轻的投影；统计格悬停上浮 2px；按钮悬停上浮 1px、按下回弹微缩（spring 曲线）。
+- **版本列表**：展开的版本表与更新说明带轻微展开动画；当前版本所在行有淡绿底与左侧标线；展开按钮补上 `aria-expanded`；滚动条改成细圆角滑块（只作用于插件自己的容器）。
+- **通知卡**：入场带回弹，底部新增与自动关闭同时长的倒计时线；手动关闭或到点关闭都先淡出再移除，并清理定时器。
+- **减少动态效果**：`@media (prefers-reduced-motion: reduce)` 下关闭全部动画与过渡，进度条退化为静态条。
+
+### 性能
+
+- **版本管理轮询**：页面不可见时跳过 15 秒 / 3 秒的 `/state` 轮询，切回可见立即补一次；`LogCard` 的 5 秒自动刷新同样在后台暂停，回到前台立刻补刷。
+- **相同状态不重渲染**：`VersionsTab` 的 `reload` 对前后两次 `/state` 做序列化比较，内容一致时复用旧 state 对象，React 跳过整棵版本列表与下方卡片的重渲染。
+- **更新提醒**：`startUpdateNotifier` 在窗口隐藏时不拉 `/state`，改为 30 秒后再看；回到前台由 `visibilitychange` 立即检查一次；增加执行中标志，避免重叠请求。
+
+### 修复
+
+- **切换显示语言后已展开的更新说明不跟着切**：`ReleaseNotes` 的 effect 依赖补上 `LANG`，会按新语言重新取正文。
+- **`aupdate-102-test.mjs` 写死日期导致过期**：用例把 `2026-12-16T00-00-00-000Z` 当「比刚创建的快照更新」的 id，跨过该时刻后它排不到第一，两条例行断言因此失败。改为相对当前时间 +1 分钟生成 id。
+
+### 测试
+
+- 新增 `aupdate-105-test.mjs`：用假 `__ModuleLoader__` / 假 React / 假 ctx 加载 `client.js` 并调用 `apply()`，验证三个槽位注册（且不注册 `settings.section`）；并静态断言 1.0.5 的开关、骨架、进度条、通知倒计时、当前行高亮、`aria-expanded`、语言依赖、隐藏时暂停轮询、同态不重渲染、CSS 新增类与花括号配平、`prefers-reduced-motion` 兜底。
+- `node --check index.js`、`node --check client.js`、`node tools/check-repository.mjs`、`tools/check-admit-request.mjs` 与全部 30 个 `aupdate-*.mjs` 通过。
+
 ## [1.0.4] — 2026-12-15
 
 修低版本宿主兜底的准入：先解包 Cordis traceable 代理，再以真实 connection 实例调用 `admit` / `requestRejection`。思路移植自 GitHub PR #3（AdekSisn215）。

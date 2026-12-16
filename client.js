@@ -1071,8 +1071,131 @@ window.__ModuleLoader__.load({
 .dsh-au-toast-ver{flex:0 0 auto;font-size:11.5px;color:var(--dsw-alias-label-tertiary,rgba(128,128,128,.95));font-variant-numeric:tabular-nums}
 .dsh-au-toast-more{font-size:11.5px;color:var(--dsw-alias-label-caption,rgba(128,128,128,.85))}
 .dsh-au-toast-foot{display:flex;align-items:center;justify-content:flex-end;gap:8px;padding-top:2px}
-@keyframes dsh-au-in{from{opacity:0;transform:translateY(10px) scale(.98)}to{opacity:1;transform:none}}
-@media (prefers-reduced-motion:reduce){.dsh-au-toast{animation:none}}
+/* ── 1.0.5：动效与加载态 ───────────────────────────────────────────────
+   原则：动效只改 transform / opacity / 颜色，不触发布局；时长走 100–400ms 的
+   微交互区间；所有动画都放在 prefers-reduced-motion 的兜底规则内可被关掉。 */
+@keyframes dsh-au-rise{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+@keyframes dsh-au-out{to{opacity:0;transform:translateY(8px) scale(.97)}}
+@keyframes dsh-au-shimmer{0%{background-position:200% 0}100%{background-position:-200% 0}}
+@keyframes dsh-au-indeterminate{0%{transform:translateX(-110%)}100%{transform:translateX(260%)}}
+@keyframes dsh-au-pulse{0%,100%{opacity:1}50%{opacity:.45}}
+@keyframes dsh-au-toast-in{from{opacity:0;transform:translateY(16px) scale(.96)}to{opacity:1;transform:none}}
+@keyframes dsh-au-toast-life{from{transform:scaleX(1)}to{transform:scaleX(0)}}
+@keyframes dsh-au-unfold{from{opacity:0;transform:translateY(-5px)}to{opacity:1;transform:none}}
+@keyframes dsh-au-indicator{from{opacity:0;transform:scale(.6)}to{opacity:1;transform:none}}
+.dsh-au-wrap{--au-ease:cubic-bezier(.22,.8,.24,1);--au-spring:cubic-bezier(.34,1.35,.64,1)}
+
+/* 入场：标题与卡片依次轻微上浮，只做一次（重新渲染不会重播）。 */
+.dsh-au-head{animation:dsh-au-rise .36s var(--au-ease) both}
+.dsh-au-wrap>.dsh-au-section{animation:dsh-au-rise .42s var(--au-ease) both}
+.dsh-au-wrap>.dsh-au-section:nth-child(2){animation-delay:.035s}
+.dsh-au-wrap>.dsh-au-section:nth-child(3){animation-delay:.07s}
+.dsh-au-wrap>.dsh-au-section:nth-child(4){animation-delay:.105s}
+.dsh-au-wrap>.dsh-au-section:nth-child(5){animation-delay:.14s}
+.dsh-au-wrap>.dsh-au-section:nth-child(6){animation-delay:.175s}
+
+/* 标题左侧一枚渐变竖条，和卡片里的圆角小方块呼应。 */
+.dsh-au-title{position:relative;padding-left:14px;letter-spacing:-.01em}
+.dsh-au-title::before{content:"";position:absolute;left:0;top:2px;bottom:2px;width:4px;border-radius:4px;
+  background:linear-gradient(180deg,var(--au-accent),color-mix(in srgb,var(--au-accent) 35%,var(--au-warn)));
+  box-shadow:0 0 12px color-mix(in srgb,var(--au-accent) 35%,transparent)}
+
+/* 卡片悬停：边框加深 + 一层很轻的浮起投影（不改变盒子尺寸）。 */
+.dsh-au-section{position:relative;transition:border-color .28s var(--au-ease),box-shadow .28s var(--au-ease)}
+.dsh-au-section:hover{border-color:var(--au-line-2);
+  box-shadow:0 1px 0 var(--au-line-2),0 12px 30px -20px color-mix(in srgb,var(--au-ink) 50%,transparent)}
+
+/* 统计格：悬停轻微上浮，数字保持等宽避免抖动。 */
+.dsh-au-stat{transition:transform .26s var(--au-ease),border-color .22s var(--au-ease),box-shadow .26s var(--au-ease)}
+.dsh-au-stat:hover{transform:translateY(-2px);border-color:var(--au-line-3);
+  box-shadow:0 10px 22px -16px color-mix(in srgb,var(--au-accent) 60%,transparent)}
+.dsh-au-stat-v{letter-spacing:-.02em}
+
+/* 按钮：悬停上浮 1px，按下回弹并微缩；投影只增减不占位。 */
+.dsh-au-btn{transition:transform .2s var(--au-spring),background .18s var(--au-ease),border-color .18s var(--au-ease),box-shadow .22s var(--au-ease),opacity .15s var(--au-ease)}
+.dsh-au-btn:hover:not(:disabled){transform:translateY(-1px);
+  box-shadow:0 6px 16px -10px color-mix(in srgb,var(--au-blue) 65%,transparent)}
+.dsh-au-btn:active:not(:disabled){transform:translateY(0) scale(.965);transition-duration:.08s}
+.dsh-au-primary{box-shadow:0 4px 14px -9px color-mix(in srgb,var(--au-ink) 70%,transparent)}
+.dsh-au-primary:hover:not(:disabled){transform:translateY(-1px);
+  box-shadow:0 9px 22px -10px color-mix(in srgb,var(--au-ink) 65%,transparent)}
+
+/* 输入类：悬停时描边略深，聚焦时已有光晕，这里补上平滑过渡。 */
+.dsh-au-input,.dsh-au-select,.dsh-au-url,.dsh-au-search{transition:border-color .2s var(--au-ease),box-shadow .25s var(--au-ease),background .2s var(--au-ease)}
+.dsh-au-input:hover:not(:disabled),.dsh-au-select:hover:not(:disabled),.dsh-au-url:hover,.dsh-au-search:hover{border-color:var(--au-line-3)}
+.dsh-au-select{cursor:pointer}
+
+/* 开关：原生 checkbox 藏成透明的可访问性载体，滑块走 spring 曲线。 */
+.dsh-au-switch{position:relative;display:inline-flex;align-items:center;flex:0 0 auto;margin-top:2px;cursor:pointer}
+.dsh-au-switch-input{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;cursor:pointer;z-index:1}
+.dsh-au-switch-input:disabled{cursor:default}
+.dsh-au-switch-track{position:relative;display:block;width:38px;height:22px;border-radius:999px;
+  border:1px solid var(--au-line-2);background:color-mix(in srgb,var(--au-slate) 20%,var(--au-paper));
+  transition:background .24s var(--au-ease),border-color .24s var(--au-ease),box-shadow .24s var(--au-ease)}
+.dsh-au-switch-knob{position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;
+  background:var(--au-paper);box-shadow:0 1px 3px color-mix(in srgb,#000 30%,transparent),0 0 0 .5px var(--au-line-2);
+  transition:transform .3s var(--au-spring),background .24s var(--au-ease)}
+.dsh-au-switch:hover .dsh-au-switch-track{border-color:var(--au-line-3)}
+.dsh-au-switch-input:checked+.dsh-au-switch-track{background:var(--au-accent);border-color:transparent;
+  box-shadow:0 2px 10px -4px color-mix(in srgb,var(--au-accent) 70%,transparent)}
+.dsh-au-switch-input:checked+.dsh-au-switch-track .dsh-au-switch-knob{transform:translateX(16px);background:#fff}
+.dsh-au-switch-input:focus-visible+.dsh-au-switch-track{outline:2px solid var(--au-blue);outline-offset:2px}
+.dsh-au-switch-input:disabled+.dsh-au-switch-track{opacity:.45}
+
+/* 加载骨架：和真实内容同高同节奏的闪光条，加载完不跳动。 */
+.dsh-au-skel{display:flex;flex-direction:column;gap:9px;padding:7px 2px}
+.dsh-au-skel-line{display:block;height:11px;border-radius:999px;
+  background:linear-gradient(90deg,color-mix(in srgb,var(--au-slate) 9%,transparent) 20%,color-mix(in srgb,var(--au-slate) 21%,transparent) 40%,color-mix(in srgb,var(--au-slate) 9%,transparent) 60%);
+  background-size:200% 100%;animation:dsh-au-shimmer 1.5s linear infinite}
+
+/* 运行进度：确定进度用宽度过渡，不确定阶段（正在生效）用滑条来回扫。 */
+.dsh-au-progressbox{display:flex;flex-direction:column;gap:7px}
+.dsh-au-progress{position:relative;height:6px;border-radius:999px;overflow:hidden;
+  background:color-mix(in srgb,var(--au-accent) 14%,var(--au-surface));box-shadow:inset 0 0 0 1px var(--au-line)}
+.dsh-au-progressfill{position:absolute;left:0;top:0;bottom:0;min-width:6px;border-radius:999px;
+  background:linear-gradient(90deg,var(--au-accent),color-mix(in srgb,var(--au-accent) 55%,var(--au-success)));
+  transition:width .45s var(--au-ease);overflow:hidden}
+.dsh-au-progressfill::after{content:"";position:absolute;inset:0;
+  background:linear-gradient(90deg,transparent,color-mix(in srgb,#fff 50%,transparent),transparent);
+  background-size:200% 100%;animation:dsh-au-shimmer 1.3s linear infinite}
+.dsh-au-progress.indeterminate .dsh-au-progressfill{width:38%;animation:dsh-au-indeterminate 1.25s var(--au-ease) infinite}
+.dsh-au-progress.indeterminate .dsh-au-progressfill::after{display:none}
+.dsh-au-progress+.dsh-au-badge{animation:dsh-au-indicator .24s var(--au-spring) both}
+
+/* 版本列表：展开/收起的版本表轻微下落；当前版本一行带淡绿底与左侧标线。 */
+.dsh-au-vlist{animation:dsh-au-unfold .24s var(--au-ease)}
+.dsh-au-notesbody{animation:dsh-au-unfold .22s var(--au-ease)}
+.dsh-au-vrow{transition:background .18s var(--au-ease),box-shadow .18s var(--au-ease)}
+.dsh-au-vrow.current{background:color-mix(in srgb,var(--au-success) 11%,transparent);
+  box-shadow:inset 2px 0 0 color-mix(in srgb,var(--au-success) 70%,transparent)}
+.dsh-au-vrow.current:hover{background:color-mix(in srgb,var(--au-success) 16%,transparent)}
+.dsh-au-pkgrow{transition:background .16s var(--au-ease),transform .18s var(--au-ease)}
+.dsh-au-pkgrow:hover{background:var(--au-hover)}
+.dsh-au-notes[open]>.dsh-au-notessum{color:var(--au-slate)}
+
+/* 滚动条：细轨道，滑到边缘不突兀；只在插件自己的包装内生效。 */
+.dsh-au-wrap ::-webkit-scrollbar{width:8px;height:8px}
+.dsh-au-wrap ::-webkit-scrollbar-track{background:transparent}
+.dsh-au-wrap ::-webkit-scrollbar-thumb{border-radius:999px;border:2px solid transparent;background-clip:padding-box;
+  background-color:color-mix(in srgb,var(--au-slate) 26%,transparent)}
+.dsh-au-wrap ::-webkit-scrollbar-thumb:hover{background-color:color-mix(in srgb,var(--au-slate) 42%,transparent)}
+.dsh-au-scroll,.dsh-au-pkglist,.dsh-au-vlist,.dsh-au-plist,.dsh-au-rec,.dsh-au-log,.dsh-au-notesbody,.dsh-au-toast-list{scrollbar-width:thin}
+
+/* 通知卡：入场带一点回弹；底部一条倒计时进度线，退场先淡出再移除。 */
+.dsh-au-toast{overflow:hidden;animation:dsh-au-toast-in .34s var(--au-spring)}
+.dsh-au-toast.leaving{animation:dsh-au-out .18s var(--au-ease) forwards;pointer-events:none}
+.dsh-au-toast-progress{position:absolute;left:0;right:0;bottom:0;height:2px;transform-origin:left center;
+  background:linear-gradient(90deg,var(--au-toast-accent,var(--dsw-alias-button-info-fill,#2f6bff)),color-mix(in srgb,var(--au-toast-accent,#2f6bff) 45%,transparent));
+  animation:dsh-au-toast-life linear forwards}
+.dsh-au-toast-badge:before{animation:dsh-au-pulse 1.9s ease-in-out infinite}
+
+/* 减少动态效果：所有位移动画、过渡与骨架闪光全部关闭，进度条退化为静态条。 */
+@media (prefers-reduced-motion:reduce){
+  .dsh-au-wrap *,.dsh-au-wrap *::before,.dsh-au-wrap *::after,
+  .dsh-au-toast,.dsh-au-toast *,.dsh-au-toast *::before{animation:none!important;transition:none!important}
+  .dsh-au-progress.indeterminate .dsh-au-progressfill{width:60%}
+  .dsh-au-btn:hover:not(:disabled),.dsh-au-stat:hover{transform:none}
+}
 `
 
     /** 只注入一次：id 存在就跳过，重复挂载/热更新都不会叠出第二份样式表。 */
@@ -1149,6 +1272,38 @@ window.__ModuleLoader__.load({
       })
     }
 
+    /**
+     * 拨动开关：原生 checkbox 只做透明的可访问性载体（Tab / 空格 / 读屏语义不变），
+     * 视觉由旁边的 track + knob 承担，滑块用 spring 曲线平移。
+     */
+    function Switch(props) {
+      const { checked, onChange, disabled } = props
+      return h('label', { className: 'dsh-au-switch' },
+        h('input', {
+          type: 'checkbox',
+          className: 'dsh-au-switch-input',
+          checked: checked === true,
+          disabled: disabled === true,
+          onChange: (event) => onChange(event.target.checked),
+        }),
+        h('span', { className: 'dsh-au-switch-track', 'aria-hidden': 'true' },
+          h('span', { className: 'dsh-au-switch-knob' }),
+        ),
+      )
+    }
+
+    /** 加载骨架：比一个省略号更能表达「内容马上就来」，也避免加载完再撑开高度。 */
+    function Skeleton(props) {
+      const lines = Math.max(1, Number(props?.lines ?? 3))
+      return h('div', { className: 'dsh-au-skel', 'aria-hidden': 'true' },
+        Array.from({ length: lines }, (_, index) => h('span', {
+          key: index,
+          className: 'dsh-au-skel-line',
+          style: { width: index === lines - 1 ? '58%' : `${94 - index * 7}%` },
+        })),
+      )
+    }
+
     function SwitchRow(props) {
       const { label, hint, value, onChange, disabled } = props
       return h('div', { className: S.row },
@@ -1156,7 +1311,7 @@ window.__ModuleLoader__.load({
           h('span', { className: S.label }, label),
           hint ? h('span', { className: S.hint }, hint) : null,
         ),
-        h(Toggle, { checked: value, onChange, disabled }),
+        h(Switch, { checked: value, onChange, disabled }),
       )
     }
 
@@ -1492,7 +1647,10 @@ window.__ModuleLoader__.load({
       }
 
       if (phase === 'loading' || draft === null) {
-        return h('div', { className: S.card }, h('span', { className: S.status }, '…'))
+        return h('div', { className: S.card },
+          h('h3', { className: S.h }, T.secGeneral),
+          h(Skeleton, { lines: 5 }),
+        )
       }
 
       const last = state?.lastRun
@@ -1728,8 +1886,19 @@ window.__ModuleLoader__.load({
 
       useEffect(() => {
         if (!auto) return undefined
-        const timer = setInterval(() => setTick((n) => n + 1), 5000)
-        return () => clearInterval(timer)
+        // 窗口在后台时不轮询；回到前台立刻补一次，数据不会停在旧值。
+        const timer = setInterval(() => {
+          if (typeof document !== 'undefined' && document.hidden) return
+          setTick((n) => n + 1)
+        }, 5000)
+        const onVisible = () => {
+          if (typeof document !== 'undefined' && document.visibilityState === 'visible') setTick((n) => n + 1)
+        }
+        document.addEventListener('visibilitychange', onVisible)
+        return () => {
+          clearInterval(timer)
+          document.removeEventListener('visibilitychange', onVisible)
+        }
       }, [auto])
 
       // 后端按追加顺序给（老的在前面），这里渲染时倒过来：最近发生的事在最上面，
@@ -1754,7 +1923,7 @@ window.__ModuleLoader__.load({
         ),
         h(SwitchRow, { label: T.logsAuto, hint: T.logsAutoHint, value: auto, onChange: setAuto }),
         phase === 'loading' && data === null
-          ? h('span', { className: S.status }, '…')
+          ? h(Skeleton, { lines: 4 })
           : phase === 'missing' || (data !== null && data.exists === false)
             ? h('span', { className: S.status }, T.logsMissing)
             : rows.length === 0
@@ -1959,12 +2128,18 @@ window.__ModuleLoader__.load({
       box.appendChild(foot)
 
       let closed = false
+      let timer = null
       const dismiss = () => {
         if (closed) return
         closed = true
         toastOpen = false
+        if (timer !== null) { clearTimeout(timer); timer = null }
         try { doc.removeEventListener('keydown', onKey, true) } catch {}
-        try { box.remove() } catch {}
+        // 退场也给一小段淡出：直接 remove() 会「啪」地消失，和入场不对称。
+        try {
+          box.classList.add('leaving')
+          setTimeout(() => { try { box.remove() } catch {} }, 190)
+        } catch { try { box.remove() } catch {} }
       }
       // Esc 也能关：浮层挡住右下角时，键盘用户不该只能等它自己消失。
       const onKey = (event) => {
@@ -1976,9 +2151,14 @@ window.__ModuleLoader__.load({
       close.addEventListener('click', dismiss)
       xBtn.addEventListener('click', dismiss)
       try { doc.addEventListener('keydown', onKey, true) } catch {}
+      // 底部倒计时线：和自动关闭用同一个时长，看得见还剩多久。
+      const life = doc.createElement('div')
+      life.className = 'dsh-au-toast-progress'
+      life.style.animationDuration = (options.ms ?? 15000) + 'ms'
+      box.appendChild(life)
       doc.body.appendChild(box)
       // 不点也不会一直挂着：默认 15 秒，搬家的提示留长一点。
-      setTimeout(dismiss, options.ms ?? 15000)
+      timer = setTimeout(dismiss, options.ms ?? 15000)
       return true
     }
 
@@ -2025,8 +2205,18 @@ window.__ModuleLoader__.load({
     function startUpdateNotifier() {
       let stopped = false
       let timer = null
-      const tick = async () => {
+      let running = false
+      const schedule = (ms) => {
         if (stopped) return
+        if (timer !== null) clearTimeout(timer)
+        timer = setTimeout(() => { timer = null; void tick() }, ms)
+      }
+      const tick = async () => {
+        if (stopped || running) return
+        // 窗口在后台时提醒也看不见：不拉 /state，等回到前台由 visibilitychange 立即补一次，
+        // 免得每分钟白读一次状态（还会连带触发 30 秒缓存过期的扫描）。
+        if (typeof document !== 'undefined' && document.hidden) { schedule(30000); return }
+        running = true
         try {
           const state = await getState(LANG)
           if (state?.settings?.notify !== false) {
@@ -2049,13 +2239,23 @@ window.__ModuleLoader__.load({
           }
         } catch {
           // 读不到就等下一轮，提醒失败不该写日志也不该报错。
+        } finally {
+          running = false
         }
-        if (!stopped) timer = setTimeout(() => void tick(), 60000)
+        schedule(60000)
       }
+      const onVisible = () => {
+        if (typeof document !== 'undefined' && document.visibilityState === 'visible' && !stopped && !running) {
+          if (timer !== null) { clearTimeout(timer); timer = null }
+          void tick()
+        }
+      }
+      try { document.addEventListener('visibilitychange', onVisible) } catch {}
       void tick()
       return () => {
         stopped = true
         if (timer !== null) clearTimeout(timer)
+        try { document.removeEventListener('visibilitychange', onVisible) } catch {}
       }
     }
 
@@ -2095,6 +2295,10 @@ window.__ModuleLoader__.load({
         if (progress.phase === 'applying') return T.progressApply
         return T.running
       })()
+      // 正在安装时按 index/total 算确定进度；正在生效（applying）阶段没有数字，用滑条来回扫。
+      const progressPercent = progress && progress.phase === 'installing' && progress.total > 0
+        ? Math.max(0, Math.min(100, Math.round((progress.index / progress.total) * 100)))
+        : null
       const stat = (key, label, value, hint) => h('div', { className: S.stat, key },
         h('span', { className: S.statK }, label),
         h('span', { className: S.statV }, value),
@@ -2110,7 +2314,23 @@ window.__ModuleLoader__.load({
           stat('done', T.lastUpdated, String(applied), T.updatedHint),
           stat('bad', T.versionsAttention, String(attention.length), attention.length > 0 ? attention[0].name : ''),
         ),
-        progress ? h('span', { className: 'dsh-au-badge run' }, runningText) : null,
+        progress ? h('div', { className: 'dsh-au-progressbox' },
+          h('div', {
+            className: 'dsh-au-progress' + (progressPercent === null ? ' indeterminate' : ''),
+            role: 'progressbar',
+            'aria-label': runningText,
+            'aria-valuemin': 0,
+            'aria-valuemax': 100,
+            ...(progressPercent !== null ? { 'aria-valuenow': progressPercent } : {}),
+          },
+            h('span', {
+              className: 'dsh-au-progressfill',
+              style: progressPercent !== null ? { width: progressPercent + '%' } : undefined,
+            }),
+          ),
+          h('span', { className: 'dsh-au-badge run' }, runningText),
+        ) : null,
+
         (last?.reason || status !== '')
           ? h('div', { className: S.row },
               last?.reason ? h('p', { className: S.note }, last.reason) : h('span', null),
@@ -2793,7 +3013,7 @@ window.__ModuleLoader__.load({
           })
           .catch(() => { if (live) setState({ status: 'error' }) })
         return () => { live = false }
-      }, [open, attempt, props.name, props.version])
+      }, [open, attempt, props.name, props.version, LANG])
 
       // 正文只在拿到之后解析一次：state 一变就重算，别在每次渲染里重跑正则。
       const blocks = useMemo(
@@ -2851,6 +3071,8 @@ window.__ModuleLoader__.load({
     function VersionsTab() {
       useLang()
       const [state, setState] = useState(null)
+      // 首次加载完成前显示骨架，避免先闪一下「空列表」再被数据顶掉。
+      const [loaded, setLoaded] = useState(false)
       const [query, setQuery] = useState('')
       const [picked, setPicked] = useState({})
       const [openName, setOpenName] = useState('')
@@ -2873,18 +3095,35 @@ window.__ModuleLoader__.load({
       const reload = useCallback(async () => {
         try {
           const next = await getState(LANG)
-          setState(next)
-        } catch {}
+          // 轮询到一模一样的状态时不换对象引用：React 直接跳过整棵版本列表的重渲染。
+          setState((prev) => {
+            if (prev === null) return next
+            try { return JSON.stringify(prev) === JSON.stringify(next) ? prev : next } catch { return next }
+          })
+        } catch {} finally {
+          setLoaded(true)
+        }
       }, [])
 
       useEffect(() => { void reload() }, [reload])
 
       // 空闲时 15 秒拉一次 /state（不碰 registry），够让统计跟上后台轮次；
-      // 切版本/跑一轮期间改回 3 秒，进度才跟得上。
+      // 切版本/跑一轮期间改回 3 秒，进度才跟得上。页面不可见时跳过轮询，
+      // 重新可见时立刻补一次，既不浪费扫描也不让数据停在旧值。
       useEffect(() => {
         const every = busy === '' ? 15000 : 3000
-        const timer = setInterval(() => { void reload() }, every)
-        return () => clearInterval(timer)
+        const timer = setInterval(() => {
+          if (typeof document !== 'undefined' && document.hidden) return
+          void reload()
+        }, every)
+        const onVisible = () => {
+          if (typeof document !== 'undefined' && document.visibilityState === 'visible') void reload()
+        }
+        document.addEventListener('visibilitychange', onVisible)
+        return () => {
+          clearInterval(timer)
+          document.removeEventListener('visibilitychange', onVisible)
+        }
       }, [busy, reload])
 
       const post = useCallback(async (path, body) => {
@@ -3216,7 +3455,9 @@ window.__ModuleLoader__.load({
           : null,
         // 包列表：勾选 → 升级选中；展开 → 全部版本 → 切过去。
         h('div', { className: S.card },
-          ordered.length === 0
+          !loaded
+            ? h(Skeleton, { lines: 6 })
+            : ordered.length === 0
             ? h('span', { className: S.status }, T.versionsEmpty)
             : h('div', { className: 'dsh-au-plist' },
                 ordered.map((item) => {
@@ -3244,7 +3485,7 @@ window.__ModuleLoader__.load({
                       item.ok === false ? h('span', { className: S.bad, title: T.versionsNeed.replace('{r}', item.need || '?') }, T.versionsBlocked) : null,
                       item.version === '' ? h('span', { className: S.pivot }, T.pkgsNotInstalled) : null,
                       next !== undefined ? h('span', { className: S.pivot }, T.versionsUpgradable) : null,
-                      h('button', { type: 'button', className: S.btn, onClick: () => void openVersions(item.name) }, expanded ? T.versionsHide : T.versionsShow),
+                      h('button', { type: 'button', className: S.btn, 'aria-expanded': expanded, onClick: () => void openVersions(item.name) }, expanded ? T.versionsHide : T.versionsShow),
                       // 卸载只在这台宿主自己装过、且不是本插件自己的行上出现：
                       // 它是最小场景（用户明确点删除），不是通用插件管理面板。
                       item.name !== 'dsh-aupdate'
@@ -3284,7 +3525,7 @@ window.__ModuleLoader__.load({
                               const bad = (listed.bad ?? []).find((entry) => entry.version === row.version)
                               const blocked = row.ok === false || bad !== undefined
                               return h('div', { key: row.version, style: { display: 'flex', flexDirection: 'column', gap: '2px' } },
-                                h('div', { className: S.vrow },
+                                h('div', { className: S.vrow + (isCurrent ? ' current' : '') },
                                 h('span', { className: S.vnum }, row.version),
                                 isCurrent ? h('span', { className: S.pivot }, T.versionsCurrent) : null,
                                 row.version === listed.latest && !isCurrent ? h('span', { className: S.pivot }, T.versionsLatest) : null,
@@ -3327,11 +3568,16 @@ window.__ModuleLoader__.load({
                 }),
               ),
         ),
-        h(HistoryCard, { state: state, busy: busy !== '', onReload: reload }),
+        // 首次加载还没回来时，先给一张骨架卡占位，别让「暂无记录/暂无备份/暂无冲突」
+        // 这类空态文案在数据到达前闪一下。加载失败（loaded 变 true 但 state 仍为 null）
+        // 则照旧渲染下面的卡片，显示各自的空态。
+        !loaded
+          ? h('div', { className: S.card }, h(Skeleton, { lines: 5 }))
+          : h(HistoryCard, { state: state, busy: busy !== '', onReload: reload }),
         // 备份与体检紧跟更新记录：它们回答的是同一个问题——「刚才动了什么、现在健不健康」。
-        h(BackupCard, { state: state, onReload: reload }),
-        h(VersionSnapshotCard, { state: state, onReload: reload }),
-        h(HealthCard, { state: state, onIgnoreConflict: ignoreConflict, busy: busy !== '' }),
+        loaded ? h(BackupCard, { state: state, onReload: reload }) : null,
+        loaded ? h(VersionSnapshotCard, { state: state, onReload: reload }) : null,
+        loaded ? h(HealthCard, { state: state, onIgnoreConflict: ignoreConflict, busy: busy !== '' }) : null,
         h(LogCard, null),
         h(AboutCard, { version: state?.version, dshVersion: state?.dshVersion }),
         // Star 条在最底下：它不参与操作，读完页面顺手露一下就够了。
