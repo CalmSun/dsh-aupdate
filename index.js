@@ -66,13 +66,44 @@ let lastGateAt = 0
  * /state 每次读都带上，设置页就能实时显示。
  */
 let progress = null
+// 正在跑的子进程（安装/取消时用来结束整棵进程树）与本轮是否已被用户取消。
+const activeChildren = new Set()
+const cancelWaiters = new Set()
+let cancelRequested = false
 
 function setProgress(value) {
   progress = value
 }
 
+function updateProgressLine(line) {
+  if (progress === null) return
+  const text = oneLine(line, 160)
+  if (text === '' || progress.line === text) return
+  progress = { ...progress, line: text, at: Date.now() }
+}
+
 function clearProgress() {
   progress = null
+}
+
+function cancelActiveRun() {
+  if (running === null) return false
+  cancelRequested = true
+  for (const waiter of [...cancelWaiters]) { try { waiter() } catch {} }
+  for (const child of [...activeChildren]) {
+    try {
+      if (process.platform === 'win32' && child.pid) {
+        const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
+        killer.on('error', () => { try { child.kill() } catch {} })
+      } else {
+        child.kill('SIGTERM')
+        try { child.kill('SIGKILL') } catch {}
+      }
+    } catch {
+      try { child.kill() } catch {}
+    }
+  }
+  return true
 }
 
 function oneLine(value, limit = 2000) {
@@ -204,6 +235,9 @@ function makeLogTemplates(lang) {
     hotApply: (state, reason) => (zh
       ? `就地生效 → ${status(state)}${reason ? '：' + reason : ''}`
       : `Hot apply → ${status(state)}${reason ? ': ' + reason : ''}`),
+    runCancelled: (n) => (zh ? `本轮已取消${n > 0 ? '，已记录已装好的 ' + n + ' 个' : ''}` : `Cycle cancelled${n > 0 ? '; ' + n + ' installed already recorded' : ''}`),
+    runCancelRequested: () => (zh ? '收到取消请求，正在结束安装子进程' : 'Cancel requested; stopping the install process'),
+    runCancelledInstall: (name, ok) => (zh ? `取消时 ${name} 已${ok ? '装好' : '停在中途'}` : `On cancel ${name} ${ok ? 'was installed' : 'stopped midway'}`),
     hotApplyRetry: (count, names) => (zh
       ? `就地生效首次没有完成（${count} 个条目未激活${names ? '：' + names : ''}），再试一次`
       : `Hot apply did not finish at first (${count} inactive entr${Number(count) === 1 ? 'y' : 'ies'}${names ? ': ' + names : ''}); retrying once`),
@@ -368,6 +402,8 @@ function makeReasonTemplates(lang) {
     sessionActive: (age) => (zh ? `会话在 ${ageText(age)} 分钟前还在写入` : `Session was written ${ageText(age)} min ago`),
     noDeps: () => (zh ? '这个 profile 里没有可检查的依赖' : 'No dependencies to check in this profile'),
     noUpdates: () => (zh ? '没有可更新的插件' : 'No updatable plugins'),
+    versionIgnored: (version) => (zh ? `已忽略 ${version} 这个版本` : `Version ${version} is ignored`),
+    runCancelled: (n) => (zh ? `本轮已取消，已装好 ${n} 个（未做热生效，重启后生效）` : `Cancelled; ${n} installed (not hot-applied, applies after restart)`),
     checkOnly: () => (zh ? '只查不装' : 'Check only'),
     gated: (reasons) => (zh
       ? `${listOf(reasons, sep)}，这一轮不安装`
@@ -656,6 +692,10 @@ const OVERRIDEABLE = [
   'backupRoot',
   // 导出目录。空 = <备份目录>/aupdate-exports。想直接存到某个文件夹就填它。
   'exportsDir',
+  // 用户可选：给 pnpm 子进程收紧网络重试/超时（仅本插件子进程 env）。
+  'fastFetch',
+  // 版本级忽略：存 "pkg@version" 字符串，自动更新跳过这些版本，手动仍可切。
+  'ignoredVersions',
 ]
 
 /** 四种调度模式。minutes 是原来的「间隔 N 分钟」，其余照抄竞品。 */
@@ -746,6 +786,10 @@ function writeOverrides(patch) {
     // 界面上点了「忽略」却什么都没发生。
     if (key === 'conflictIgnore') {
       next[key] = stringList(raw)
+      continue
+    }
+    if (key === 'ignoredVersions') {
+      next[key] = stringList(raw).filter((item) => /^.+@[^@]+$/u.test(item)).slice(0, 500)
       continue
     }
     // 保留期限三个键都是数字，走 RETENTION_CHOICES 的取值集合；
@@ -934,6 +978,10 @@ function settingsOf(config) {
     backupRetentionDays: retentionOf(config, 'backupRetentionDays', 7),
     // 用户手动忽略掉的冲突结论。存成稳定的字符串键，界面上有「恢复」入口。
     conflictIgnore: stringList(config?.conflictIgnore),
+    // 版本级忽略清单（pkg@version）：自动更新跳过它，手动切换仍可用。
+    ignoredVersions: stringList(config?.ignoredVersions).filter((item) => /^.+@[^@]+$/u.test(item)).slice(0, 500),
+    // 可选：给 pnpm 子进程收紧网络重试/超时（仅 env，不改 profile 文件）。默认关。
+    fastFetch: booleanSetting(config, 'fastFetch', false),
     // 说明：这两个键不进 Config schema（见 OVERRIDEABLE 上的注释），
     // 所以只能通过设置页/覆盖层改，改坏了不会影响插件加载。
   }
@@ -1266,6 +1314,18 @@ function policyRejectionOf(output) {
     readyAt: Number.isFinite(readyAt) ? new Date(readyAt).toISOString() : null,
     publishedAt: Number.isFinite(publishedAt) ? new Date(publishedAt).toISOString() : null,
   }
+}
+
+/**
+ * pnpm 的「构建脚本待批准」错误识别：pnpm 11 默认不运行依赖的 install/postinstall 脚本，
+ * 遇到 allowBuilds 占位或未批准时会报 'Ignored build scripts' / 'approve-builds' 等文本，
+ * 包其实可能装了一半。插件只把它翻译成可操作提示（列出包名），不改用户配置。
+ */
+function buildApprovalOf(output) {
+  const text = String(output ?? '')
+  if (!/allowBuilds|onlyBuiltDependencies|Ignored build scripts|approve-builds|ignoredBuilds/iu.test(text)) return null
+  const names = [...new Set([...text.matchAll(/(?:^|[\s:,(])((?:@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*)@(\d[\w.+-]*)/giu)].map((m) => m[1] + '@' + m[2].replace(/[.,;:]+$/u, '')))].slice(0, 6)
+  return { packages: names }
 }
 
 /**
@@ -2175,26 +2235,62 @@ function runOnce(command, args, options) {
       finish({ ok: false, output: String(error?.message ?? error) })
       return
     }
+    const ignoreCancel = options.ignoreCancel === true
+    if (!ignoreCancel) activeChildren.add(child)
     let output = ''
+    let pendingLine = ''
+    const pushLine = (line) => {
+      const text = oneLine(line, 160)
+      if (text !== '' && typeof options.onLine === 'function') {
+        try { options.onLine(text) } catch {}
+      }
+    }
     const collect = (chunk) => {
-      if (output.length < 20000) output += String(chunk)
+      const piece = String(chunk)
+      if (output.length < 20000) output += piece
+      // 流式进度：只把最后一行（无换行也算）推给 onLine，不攒整段输出；
+      // 进度条下方就能滚动看到当前阶段，而不是等命令结束才露面。
+      pendingLine += piece
+      const lines = pendingLine.split(/\r?\n/u)
+      pendingLine = lines.pop() ?? ''
+      for (const line of lines) { const t = line.trim(); if (t !== '') pushLine(t) }
+      if (pendingLine.trim() !== '') pushLine(pendingLine.trim())
     }
     child.stdout?.on('data', collect)
     child.stderr?.on('data', collect)
+    let cancelled = false
+    let killTimer = null
     const timer = setTimeout(() => {
-      try {
-        child.kill()
-      } catch {}
-      finish({ ok: false, output: output + ' 超时' })
+      try { child.kill() } catch {}
+      finish({ ok: false, output: output + ' 超时', timedOut: true })
     }, options.timeoutMs)
     timer.unref?.()
-    child.on('error', (error) => {
+    const onCancelEvent = () => {
+      if (cancelled) return
+      cancelled = true
+      killTimer = setTimeout(() => {
+        try { child.kill('SIGKILL') } catch {}
+      }, 2500)
+      killTimer.unref?.()
+    }
+    // 任务跑在后台时取消信号一到就立刻结束子进程树（Windows 下由 cancelActiveRun 发 taskkill）。
+    if (!ignoreCancel) {
+      cancelWaiters.add(onCancelEvent)
+      if (cancelRequested) onCancelEvent()
+    }
+    const cleanup = () => {
       clearTimeout(timer)
-      finish({ ok: false, output: String(error?.message ?? error) })
+      if (killTimer !== null) clearTimeout(killTimer)
+      activeChildren.delete(child)
+      cancelWaiters.delete(onCancelEvent)
+    }
+    child.on('error', (error) => {
+      cleanup()
+      finish({ ok: false, output: String(error?.message ?? error), cancelled })
     })
     child.on('close', (code) => {
-      clearTimeout(timer)
-      finish({ ok: code === 0, output })
+      cleanup()
+      finish({ ok: code === 0 && !cancelled, output, cancelled: cancelled || cancelRequested })
     })
   })
 }
@@ -2217,7 +2313,22 @@ function canTouch(profileDir, pkgName) {
   }
 }
 
-async function installOne(runner, profileName, profileDir, pkgName, version, registry = '') {
+/**
+ * 可选：给本轮 pnpm 子进程收紧网络重试/超时（只通过子进程 env 传递，不改 profile 的
+ * .npmrc 或 pnpm-workspace.yaml；pnpm 11 认 pnpm_config_* 环境变量）。默认关。
+ * 验证过 pnpm.cmd config get fetch-retries/fetch-timeout/network-concurrency 能读到值。
+ */
+function fastFetchEnv(settings) {
+  if (settings?.fastFetch !== true) return {}
+  return {
+    pnpm_config_fetch_retries: '1',
+    pnpm_config_fetch_timeout: '20000',
+    pnpm_config_network_concurrency: '4',
+    pnpm_config_fetch_concurrency: '4',
+  }
+}
+
+async function installOne(runner, profileName, profileDir, pkgName, version, registry = '', settings = null) {
   const probe = canTouch(profileDir, pkgName)
   if (!probe.ok) {
     writeLog('installSkippedBusy', [pkgName, probe.detail])
@@ -2226,7 +2337,7 @@ async function installOne(runner, profileName, profileDir, pkgName, version, reg
   const args = [...runner.prefix, 'plugin', '--profile', profileName, 'add', pkgName + '@' + version]
   // 选了安装源就让 pnpm 也走这个源：npm_config_registry 是 pnpm 也认的变量，
   // 只作用于这个子进程，不动 profile 的 .npmrc，也不动 pnpm 自己的配置。
-  const env = { ...runner.env, CI: '1' }
+  const env = { ...runner.env, CI: '1', ...(settings?.fastFetch === true ? { pnpm_config_fetch_retries: '1', pnpm_config_fetch_timeout: '20000', pnpm_config_network_concurrency: '4', pnpm_config_fetch_concurrency: '4' } : {}) }
   if (registry !== '') env.npm_config_registry = registry
   // 装前记下磁盘上是什么：pnpm 换版本时是「先删旧目录、再 import 新的」，
   // 一旦 import 被 EPERM 之类打断，旧版就没了、新版也没落盘——包整个消失。
@@ -2244,8 +2355,21 @@ async function installOne(runner, profileName, profileDir, pkgName, version, reg
     env,
     shell: runner.shell === true,
     timeoutMs: INSTALL_TIMEOUT_MS,
+    onLine: (line) => updateProgressLine(line),
   })
   const tail = String(result.output ?? '').trim().split('\n').slice(-4).join(' / ')
+  if (result.cancelled === true) {
+    // 取消也要看现场：半途被杀后可能已经换上新版、旧版被删。先回读并按需恢复，再报已取消。
+    versionCache.delete(join(profileDir, 'node_modules', pkgName, 'package.json'))
+    const afterCancel = installedVersion(profileDir, pkgName, null)
+    if (afterCancel === version) return { name: pkgName, version, ok: true, cancelled: true, detail: oneLine('已安装（取消时已落盘）：' + tail, 600) }
+    if (afterCancel === null && before !== null) {
+      const restored = await restorePackage(runner, profileName, profileDir, pkgName, before, registry)
+      writeLog('packageVanished', [pkgName, before, restored.ok === true, restored.detail ?? ''])
+      return { name: pkgName, version, ok: false, cancelled: true, vanished: true, restored: restored.ok === true, detail: oneLine('已取消；包被卸掉，' + (restored.ok === true ? '已恢复到 ' + before : '恢复也失败：' + (restored.detail ?? '')), 600) }
+    }
+    return { name: pkgName, version, ok: false, cancelled: true, detail: oneLine('已取消；磁盘上是 ' + (afterCancel ?? '读不到') + '；' + tail, 600) }
+  }
   if (!result.ok) {
     versionCache.delete(join(profileDir, 'node_modules', pkgName, 'package.json'))
     const after = installedVersion(profileDir, pkgName, null)
@@ -2268,7 +2392,8 @@ async function installOne(runner, profileName, profileDir, pkgName, version, reg
         ),
       }
     }
-    return { name: pkgName, version, ok: false, policy: policyRejectionOf(result.output), detail: oneLine(tail, 600) }
+    const buildNeed = (() => { const t = String(result.output ?? ''); if (!/allowBuilds|onlyBuiltDependencies|Ignored build scripts|approve-builds|ignoredBuilds/iu.test(t)) return null; const names = [...new Set([...t.matchAll(/(?:^|[\s:,(])((?:@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*)@(\d[\w.+-]*)/giu)].map((m) => m[1] + '@' + m[2].replace(/[.,;:]+$/u, '')))].slice(0, 6); return { packages: names } })()
+    return { name: pkgName, version, ok: false, policy: policyRejectionOf(result.output), buildApproval: buildNeed, detail: oneLine((buildNeed ? '需要批准构建脚本：' + (buildNeed.packages.join('、') || '见 pnpm 输出') + '；' : '') + tail, 600) }
   }
   // 命令返回 0 不等于装上了：pnpm 可能只是「已是最新」什么也没做。
   // 回读磁盘上的真实版本，才能说这一条到底成没成。
@@ -2317,6 +2442,8 @@ async function restorePackage(runner, profileName, profileDir, pkgName, version,
     env,
     shell: runner.shell === true,
     timeoutMs: INSTALL_TIMEOUT_MS,
+    onLine: (line) => updateProgressLine(line),
+    ignoreCancel: true,
   })
   const tail = String(result.output ?? '').trim().split('\n').slice(-4).join(' / ')
   versionCache.delete(join(profileDir, 'node_modules', pkgName, 'package.json'))
@@ -2338,7 +2465,7 @@ async function restorePackage(runner, profileName, profileDir, pkgName, version,
  *
  * 返回 null 表示这一批不该合并，调用方按原来的逐包路径走。
  */
-async function installBatch(runner, profileName, profileDir, batch, registry = '') {
+async function installBatch(runner, profileName, profileDir, batch, registry = '', settings = null) {
   if (batch.length < 2) return null
   const blocked = batch.find((item) => item.name === name)
   if (blocked !== undefined) return null
@@ -2355,13 +2482,14 @@ async function installBatch(runner, profileName, profileDir, batch, registry = '
     if (from !== null && from !== item.version) backupPackage(profileDir, item.name, from)
   }
   const args = [...runner.prefix, 'plugin', '--profile', profileName, 'add', ...batch.map((item) => item.name + '@' + item.version)]
-  const env = { ...runner.env, CI: '1' }
+  const env = { ...runner.env, CI: '1', ...(settings?.fastFetch === true ? { pnpm_config_fetch_retries: '1', pnpm_config_fetch_timeout: '20000', pnpm_config_network_concurrency: '4', pnpm_config_fetch_concurrency: '4' } : {}) }
   if (registry !== '') env.npm_config_registry = registry
   const result = await runOnce(runner.command, args, {
     cwd: profileDir,
     env,
     shell: runner.shell === true,
     timeoutMs: INSTALL_TIMEOUT_MS,
+    onLine: (line) => updateProgressLine(line),
   })
   const tail = String(result.output ?? '').trim().split('\n').slice(-4).join(' / ')
   // 命令失败不等于每个包都失败：回读磁盘，逐个判定。pnpm 失败时可能一个都没动，
@@ -2396,10 +2524,13 @@ async function installBatch(runner, profileName, profileDir, batch, registry = '
     }
     // 这一包为什么没装上：如果整批的输出里是「发布太新」，那是策略拒绝，
     // 不是安装故障——交给调用方按「暂缓」处理，别记进抑制表。
+    const buildNeed = (() => { const t = String(result.output ?? ''); if (!/allowBuilds|onlyBuiltDependencies|Ignored build scripts|approve-builds|ignoredBuilds/iu.test(t)) return null; const names = [...new Set([...t.matchAll(/(?:^|[\s:,(])((?:@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*)@(\d[\w.+-]*)/giu)].map((m) => m[1] + '@' + m[2].replace(/[.,;:]+$/u, '')))].slice(0, 6); return { packages: names } })()
     outcomes.push({
       name: item.name,
       version: item.version,
       ok: false,
+      cancelled: result.cancelled === true,
+      buildApproval: buildNeed,
       policy: policyRejectionOf(result.output),
       // detail 标出是哪一个包：合并安装时整批共用一段 pnpm 输出，
       // 不标归属的话两条失败记录的正文会一模一样，看不出是哪个包的问题。
@@ -3656,6 +3787,27 @@ async function notesFetch(pkgName, version, repo, cacheKey) {
       }
     }
   }
+  // 第三级：没有发布说明时退到提交记录（GitHub compare），只列提交标题，最多 20 条。
+  // 这是 best-effort：API 限流或仓库不可用就保持没有说明。
+  if (value === null && !rateLimited) {
+    const tag = 'v' + version
+    for (const base of ['v' + version, version]) {
+      try {
+        const text = await fetchText('https://api.github.com/repos/' + repo + '/commits?per_page=20&sha=' + encodeURIComponent(tag))
+        if (text === null) continue
+        const list = JSON.parse(text)
+        if (!Array.isArray(list) || list.length === 0) continue
+        const lines = list
+          .map((item) => (item?.commit?.message ? String(item.commit.message).split(/\r?\n/u)[0].trim() : ''))
+          .filter((line) => line !== '')
+        if (lines.length === 0) continue
+        value = { body: lines.map((line) => '- ' + line).join('\n'), source: 'commits', url: 'https://github.com/' + repo + '/commits/' + encodeURIComponent(tag) }
+        break
+      } catch (error) {
+        if (error?.status === 403 || error?.status === 429) { rateLimited = true; break }
+      }
+    }
+  }
   const record = { value, rateLimited, at: Date.now() }
   // 没拿到就缓存 2 分钟（短），拿到了缓存 6 小时：失败要能较快重试，成功不必反复请求。
   notesCache.set(cacheKey, { at: Date.now() - (value === null ? NOTES_TTL_MS - 120_000 : 0), value, rateLimited })
@@ -4297,9 +4449,11 @@ async function hotApply(ctx, requiredBefore) {
 }
 function beginningRun(mode, ctxRef, options = {}) {
   if (running !== null) return null
-  if (mode === 'update') setProgress({ phase: 'checking', index: 0, total: 0, name: '' })
+  cancelRequested = false
+  if (mode === 'update') setProgress({ phase: 'checking', index: 0, total: 0, name: '', line: '', startedAt: Date.now() })
   const promise = runCycle(mode, ctxRef, options).finally(() => {
     running = null
+    cancelRequested = false
     clearProgress()
   })
   running = promise
@@ -4371,6 +4525,9 @@ async function runCycle(mode, ctxRef, options = {}) {
           }
           if (target === null) return { name: dep.name, current, why: { code: 'noTag', args: [tag] } }
           if (current === null) return { name: dep.name, current, why: { code: 'noInstalled' } }
+          if (settings.ignoredVersions.includes(dep.name + '@' + target)) {
+            return { name: dep.name, current, target, why: { code: 'versionIgnored', args: [target] } }
+          }
           const verdict = upgradeVerdict(target, current, tag, settings)
           if (!verdict.ok) {
             // 「已经是最新」不算异常，不必出现在 skipped 里。
@@ -4522,7 +4679,7 @@ async function applyUpdates(ctxRef, report, settings, runner, profileDir, profil
     const batchTargets = ordered.map((update) => ({ name: update.name, version: update.target }))
     let batchDone = false
     if (batchTargets.length > 1) {
-      setProgress({ phase: 'installing', index: batchTargets.length, total, name: '' })
+      setProgress({ phase: 'installing', index: batchTargets.length, total, name: '', line: '', startedAt: progress?.startedAt ?? Date.now() })
       writeLog('installingBatch', [batchTargets.length, batchTargets.map((item) => item.name).join('、')])
       // 慢装提示按整轮计时：合并后一个 pnpm 进程跑完所有包，没有逐包边界，
       // 再按包各报一次只会刷屏。
@@ -4532,7 +4689,7 @@ async function applyUpdates(ctxRef, report, settings, runner, profileDir, profil
       batchSlow.unref?.()
       let batchOutcomes = null
       try {
-        batchOutcomes = await installBatch(runner, profileName, profileDir, batchTargets, settings.registry)
+        batchOutcomes = await installBatch(runner, profileName, profileDir, batchTargets, settings.registry, settings)
       } finally {
         clearTimeout(batchSlow)
       }
@@ -4544,6 +4701,10 @@ async function applyUpdates(ctxRef, report, settings, runner, profileDir, profil
           const policy = outcome.policy ?? null
           report.installed.push(outcome)
           writeLog('install', [update.name, update.target, outcome.ok === true, outcome.detail ?? ''])
+          if (outcome.cancelled === true) {
+            report.cancelled = (report.cancelled ?? 0) + 1
+            writeLog('runCancelledInstall', [update.name, outcome.ok === true])
+          }
           if (outcome.ok) {
             clearFailure(update.name, update.target)
             appendHistory({
@@ -4555,6 +4716,8 @@ async function applyUpdates(ctxRef, report, settings, runner, profileDir, profil
               profile: profileName,
               rolledBack: false,
             })
+          } else if (outcome.cancelled === true) {
+            // 取消导致未装上：已记取消，不记失败抑制。
           } else if (outcome.vanished === true) {
             writeLog('vanishedBlocked', [update.name, outcome.restored === true])
             report.blocked.push({
@@ -4592,7 +4755,7 @@ async function applyUpdates(ctxRef, report, settings, runner, profileDir, profil
     if (!batchDone) for (let i = 0; i < ordered.length; i += 1) {
       const update = ordered[i]
       // 每装一个之前更新一次进度；日志也写一行，日志卡片里能看到同样的话。
-      setProgress({ phase: 'installing', index: i + 1, total, name: update.name })
+      setProgress({ phase: 'installing', index: i + 1, total, name: update.name, line: '', startedAt: Date.now() })
       writeLog('installing', [i + 1, total, update.name])
       // 慢装提示：到点就报，不等整个命令结束。pnpm 的网络重试会把 WARN
       // 攒到结束才吐出来，中途必须有个「还在跑、已经跑了多久」的锚点。
@@ -4603,12 +4766,16 @@ async function applyUpdates(ctxRef, report, settings, runner, profileDir, profil
       slowTimer.unref?.()
       let outcome
       try {
-        outcome = await installOne(runner, profileName, profileDir, update.name, update.target, settings.registry)
+        outcome = await installOne(runner, profileName, profileDir, update.name, update.target, settings.registry, settings)
       } finally {
         clearTimeout(slowTimer)
       }
       report.installed.push(outcome)
       writeLog('install', [update.name, update.target, outcome.ok === true, outcome.detail ?? ''])
+      if (outcome.cancelled === true) {
+        report.cancelled = (report.cancelled ?? 0) + 1
+        writeLog('runCancelledInstall', [update.name, outcome.ok === true])
+      }
       if (outcome.ok) {
         clearFailure(update.name, update.target)
         appendHistory({
@@ -4620,6 +4787,8 @@ async function applyUpdates(ctxRef, report, settings, runner, profileDir, profil
           profile: profileName,
           rolledBack: false,
         })
+      } else if (outcome.cancelled === true) {
+        // 取消后没能装好：已记录取消，不计失败抑制。
       } else if (outcome.vanished === true) {
         // 包被卸掉了：这是最严重的一类失败，抑制没有意义（抑制的是「这个版本装不上」，
         // 而这里的问题是本该在盘上的包没了）。已恢复就照常记录，没恢复就标出来。
@@ -4660,8 +4829,16 @@ async function applyUpdates(ctxRef, report, settings, runner, profileDir, profil
         noteFailure(update.name, update.target)
       }
     }
-    setProgress({ phase: 'applying', index: total, total, name: '' })
+    const cancelledDuringInstall = cancelRequested === true
     const okCount = report.installed.filter((item) => item.ok).length
+    if (cancelledDuringInstall) {
+      report.status = okCount > 0 ? 'partial' : 'cancelled'
+      report.reload = { status: 'skipped', reason: { code: 'runCancelled' } }
+      report.reason = { code: 'runCancelled', args: [okCount] }
+      writeLog('cycle', [report.mode, report.status, report.reason])
+      return report
+    }
+    setProgress({ phase: 'applying', index: total, total, name: '', line: '', startedAt: Date.now() })
     if (okCount === 0) {
       report.status = 'failed'
       report.reason = { code: 'noneInstalled' }
@@ -5006,6 +5183,8 @@ function settingsSnapshot(config, ctxRef, lang) {
     registry: settings.registry,
     // 运行中的进度：没在跑时为 null，设置页据此决定要不要显示进度条。
     progress: progress === null ? null : { ...progress },
+    running: running !== null,
+    cancelRequested: running !== null && cancelRequested === true,
     lastRun: lastRun === null ? null : {
       status: lastRun.status,
       reason: renderReason(lastRun.reason, lang),
@@ -5411,6 +5590,12 @@ function registerRoutes(scope, ctxRef) {
           })
           return
         }
+        if (suffix === '/run/cancel') {
+          const cancelled = cancelActiveRun()
+          if (cancelled) writeLog('runCancelRequested', [])
+          sendJson(res, 200, { ok: true, cancelled })
+          return
+        }
         if (suffix === '/run') {
           const body = await readBody(req)
           const mode = body?.mode === 'check' ? 'check' : 'update'
@@ -5459,7 +5644,7 @@ function registerRoutes(scope, ctxRef) {
   }
 }
 
-export { snapshotPackageRows, collectDataFiles, dataOwnerOf, dataHome, cleanBackupRoot, versionSnapshotRoot, backupRoot, exportsRoot, exportVersionSnapshot, deleteVersionSnapshot, deletePackageBackup, importVersionSnapshot, createVersionSnapshot, listVersionSnapshots, restoreVersionSnapshot, versionSnapshotFile, dataNameKeys, dataFilesOf, aupdateHome, restoreManifests, splitAnswers, policyRejectionOf, installBatch, installOne, compareVersions, satisfiesRange, dshRequirementOf, dshRequirementOk, upgradeVerdict, pickRollbackTarget, readHistory, historyPath, distTagFor, cliRunner, dependencyList, installedVersion, registryTags, hotApply, runCycle, settingsOf, readOverrides, writeOverrides, takeProfileLock, releaseProfileLock, sessionAgeMinutes, activityReasons, settingsSnapshot, snapshotProfile, snapshotRoot, pruneSnapshots, nextDelayMinutes, readLogTail, logPath, pruneAll, pruneHistory, pruneLog, conflictsOf, conflictKey, applyConflictIgnore, healthOf, backupPackage, listBackups, pidAlive, looksLikeManager, toolNamesOf, pruneBackupsByAge, repositoryOf, extractVersionNotes, releaseNotesOf, admitRequest }
+export { snapshotPackageRows, collectDataFiles, dataOwnerOf, dataHome, cleanBackupRoot, versionSnapshotRoot, backupRoot, exportsRoot, exportVersionSnapshot, deleteVersionSnapshot, deletePackageBackup, importVersionSnapshot, createVersionSnapshot, listVersionSnapshots, restoreVersionSnapshot, versionSnapshotFile, dataNameKeys, dataFilesOf, aupdateHome, restoreManifests, splitAnswers, policyRejectionOf, installBatch, installOne, compareVersions, satisfiesRange, dshRequirementOf, dshRequirementOk, upgradeVerdict, pickRollbackTarget, readHistory, historyPath, distTagFor, cliRunner, dependencyList, installedVersion, registryTags, hotApply, runCycle, settingsOf, readOverrides, writeOverrides, takeProfileLock, releaseProfileLock, sessionAgeMinutes, activityReasons, settingsSnapshot, snapshotProfile, snapshotRoot, pruneSnapshots, nextDelayMinutes, readLogTail, logPath, pruneAll, pruneHistory, pruneLog, conflictsOf, conflictKey, applyConflictIgnore, healthOf, backupPackage, listBackups, pidAlive, looksLikeManager, toolNamesOf, pruneBackupsByAge, repositoryOf, extractVersionNotes, releaseNotesOf, admitRequest, activationFailureOf, fastFetchEnv, buildApprovalOf, cancelActiveRun }
 
 export function apply(ctx, config) {
   const ctxRef = { ctx, config }

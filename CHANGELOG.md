@@ -9,6 +9,25 @@
 > `package.json`（是拿前一个提交的状态发布的）。因此它们**没有对应的 git tag 与 Release**，
 > 也不在下面的 `## [x.y.z]` 列表里。要装请用 npm 版本号，或直接装 latest。
 
+## [1.0.7] — 2026-12-17
+
+按竞品调研优先级补齐「安装过程可观测可取消、pnpm 等待优化、版本级忽略、需重启提示、说明兜底与构建批准提示」。
+
+### 新增
+
+- **安装过程流式进度与一键取消**：安装阶段进度条下方实时显示 pnpm 最新一行输出（只保留当前行，不把整段流塞进 /state）与已用时；进度条旁新增「取消本轮」按钮（`POST /run/cancel`）。取消会向本插件拉起的 pnpm 子进程树发 `taskkill /T /F`（其他平台 SIGTERM→SIGKILL），装到一半已落盘的包照常回读：已装好的记录、被卸掉的旧版按既有逻辑自动恢复，已取消的不计入失败抑制；取消后跳过热生效并如实报 `cancelled/partial`（原因 `runCancelled`）。
+- **版本级忽略（`ignoredVersions`）**：设置覆盖层保存 `pkg@version` 清单（最多 500 条）；扫描自动更新目标时跳过（原因 `versionIgnored`）；版本列表每行新增「不自动升级此版 / 恢复自动升级此版」按钮和「已忽略此版本」徽标，手动切换仍可用。
+- **可选的 pnpm 网络等待收紧（`fastFetch`，默认关）**：开启后仅对本插件拉起的 pnpm 子进程 env 注入 `pnpm_config_fetch_retries=1`、`pnpm_config_fetch_timeout=20000`、`pnpm_config_network_concurrency=4`、`pnpm_config_fetch_concurrency=4`（已用本机 pnpm 11 验证 `config get` 能读到这些 `pnpm_config_*` 变量）；不改 `.npmrc` 或 `pnpm-workspace.yaml`。设置页「安装源」区新增开关。
+- **需重启提示块**：上一次结果含 `reloadInactive` 或 `reload=restart` 时，卡片显示醒目的「需重启 DSH」说明块（含未恢复条目清单），把 1.0.6 的 `partial` 结果讲清楚。
+- **pnpm 构建批准提示**：识别 `allowBuilds` / `Ignored build scripts` / `onlyBuiltDependencies` 等错误文本，在安装失败详情前附加「需要批准构建脚本：包名…」提示；不自动改配置。
+- **更新说明提交兜底**：CHANGELOG 与 GitHub Release 都拿不到时，按 `v<version>` 询问 GitHub commits API（最多 20 条）列提交标题，标为 `source: commits`。
+- **测试**：新增 `aupdate-107-test.mjs`（23 条断言）。
+
+### 兼容性说明
+
+- `aupdate-105-test.mjs` 的版本断言此前要求等于 1.0.5，已改为「主 1.0、次≥5」形态；其余既有测试保持通过。
+- 本轮未接入 `updateBundle`、宿主重启助手或 WebDAV/Gist 云同步：宿主原生接口在不同 0.2.x/0.3.x 版本上契约不确定，云同步会增加凭据与冲突面；当前以子进程 env 与公开路由实现，风险更低。
+
 ## [1.0.6] — 2026-12-17
 
 修正就地生效（hotApply）对宿主「条目未激活」异常的判定：pkg 已经全部装好、只是个别插件条目在重载瞬间没恢复时，不再把整轮报成「失败」。

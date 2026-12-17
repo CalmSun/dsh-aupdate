@@ -139,6 +139,20 @@ window.__ModuleLoader__.load({
         regUrlHint: 'http(s)://…；填的不是 http(s) 就退回「跟随 pnpm」',
         compatCheck: '装前检查 DSH 兼容性',
         compatCheckHint: '宿主是等插件卸下之后才拒绝装不上的版本的；提前拦下，快照不会白拍、也不会留下半装的样子',
+        fastFetch: '收紧 pnpm 网络等待',
+        fastFetchHint: '只对本插件拉起的 pnpm 子进程生效（重试 1 次、单次超时 20 秒、并发 4），不改你的 .npmrc；网络慢时镜像等待更短，默认关',
+        progressCancel: '取消本轮',
+        progressCancelling: '正在取消…',
+        progressElapsed: '已用时 {s} 秒',
+        progressLineLabel: 'pnpm 最新输出',
+        versionIgnore: '不自动升级此版',
+        versionUnignore: '恢复自动升级此版',
+        versionIgnored: '已忽略此版本',
+        versionIgnoredNote: '此版本被标记为不自动升级，手动仍可切换',
+        needRestart: '需重启 DSH',
+        needRestartHint: '新版本已装到磁盘，但个别插件条目在热生效时未恢复运行；请完全退出并重新打开 DSH。',
+        cancelHint: '已取消，安装子进程已停止；已落盘的包会留在结果里',
+        cancelRequested: '已发送取消请求，等待子进程退出…',
         dshVersion: 'DSH 版本',
         lagTitle: '镜像落后',
         lagNote: '{n} 个插件的镜像还没同步，官方源已经有新版本',
@@ -439,6 +453,20 @@ window.__ModuleLoader__.load({
         regUrl: 'Custom registry URL',
         regUrlHint: 'http(s)://…; anything else falls back to Follow pnpm',
         compatCheck: 'Check DSH compatibility first',
+        fastFetch: 'Tighten pnpm network waits',
+        fastFetchHint: 'Applies only to pnpm child processes started by this plugin (1 retry, 20s timeout, concurrency 4); does not touch your .npmrc. Default off.',
+        progressCancel: 'Cancel this cycle',
+        progressCancelling: 'Cancelling…',
+        progressElapsed: '{s}s elapsed',
+        progressLineLabel: 'Latest pnpm output',
+        versionIgnore: 'Do not auto-upgrade',
+        versionUnignore: 'Auto-upgrade this again',
+        versionIgnored: 'Ignored version',
+        versionIgnoredNote: 'Marked to skip in automatic updates; you can still switch manually',
+        needRestart: 'Restart DSH needed',
+        needRestartHint: 'The new package is on disk, but some plugin entries did not come back after hot apply; fully quit and reopen DSH.',
+        cancelHint: 'Cancelled: the install child process was stopped; packages already written stay in the result',
+        cancelRequested: 'Cancel requested; waiting for the child process to exit…',
         compatCheckHint: 'The host refuses unusable versions only after the bundle is gone; stopping earlier keeps the snapshot and the profile clean',
         dshVersion: 'DSH version',
         lagTitle: 'Mirror behind',
@@ -834,6 +862,16 @@ window.__ModuleLoader__.load({
       return { ok: response.ok, payload }
     }
 
+    async function cancelRun() {
+      const response = await fetch(endpoint('run/cancel') + langQuery(), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: '{}',
+      })
+      const payload = await response.json().catch(() => null)
+      return response.ok && payload?.ok === true ? true : false
+    }
+
     async function runNow(mode) {
       const response = await fetch(endpoint('run') + langQuery(), {
         method: 'POST',
@@ -1161,6 +1199,14 @@ window.__ModuleLoader__.load({
 .dsh-au-progress.indeterminate .dsh-au-progressfill{width:38%;animation:dsh-au-indeterminate 1.25s var(--au-ease) infinite}
 .dsh-au-progress.indeterminate .dsh-au-progressfill::after{display:none}
 .dsh-au-progress+.dsh-au-badge{animation:dsh-au-indicator .24s var(--au-spring) both}
+.dsh-au-progressmeta{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.dsh-au-progresscancel{margin-left:auto;min-height:24px;padding:2px 10px;font-size:11.5px}
+.dsh-au-progressline{display:flex;align-items:baseline;gap:8px;min-width:0;font-size:11.5px;color:var(--au-caption);line-height:1.45}
+.dsh-au-progresslinelabel{flex:0 0 auto;font-weight:600;color:var(--au-slate)}
+.dsh-au-progresslinetext{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--au-slate)}
+.dsh-au-callout{display:flex;flex-direction:column;gap:3px;padding:9px 12px;border-radius:var(--au-radius-md);font-size:12px;line-height:1.5;border:1px solid var(--au-line-2);background:var(--au-surface)}
+.dsh-au-callout.warn{border-color:color-mix(in srgb,var(--au-warn) 45%,var(--au-line));background:color-mix(in srgb,var(--au-warn) 9%,var(--au-paper))}
+.dsh-au-callout.warn strong{color:color-mix(in srgb,var(--au-warn) 72%,var(--au-ink));font-weight:700}
 
 /* 版本列表：展开/收起的版本表轻微下落；当前版本一行带淡绿底与左侧标线。 */
 .dsh-au-vlist{animation:dsh-au-unfold .24s var(--au-ease)}
@@ -1767,6 +1813,7 @@ window.__ModuleLoader__.load({
               )
             : null,
           h(SwitchRow, { label: T.compatCheck, hint: T.compatCheckHint, value: draft.compatCheck !== false, onChange: (v) => patch('compatCheck', v) }),
+          h(SwitchRow, { label: T.fastFetch, hint: T.fastFetchHint, value: draft.fastFetch === true, onChange: (v) => patch('fastFetch', v) }),
           // 备份目录：留空就是默认的 ~/.dsh。改这里会同时移动按包备份、
           // 版本快照与 manifest 快照三类落盘（日志仍在 ~/.dsh/aupdate.log）。
           h('div', { className: S.row },
@@ -2284,6 +2331,23 @@ window.__ModuleLoader__.load({
         .filter((row) => row !== null)
       const attention = Array.isArray(props.attention) ? props.attention : []
       const progress = props.state?.progress
+      const [cancelling, setCancelling] = useState(false)
+      const [nowTick, setNowTick] = useState(0)
+      const running = props.state?.running === true || props.state?.cancelRequested === true
+      useEffect(() => {
+        if (!progress) return undefined
+        const timer = setInterval(() => setNowTick((n) => n + 1), 1000)
+        return () => clearInterval(timer)
+      }, [progress !== null])
+      const doCancel = async () => {
+        if (cancelling) return
+        setCancelling(true)
+        try { await cancelRun() } catch {}
+        setTimeout(() => setCancelling(false), 6000)
+      }
+      const elapsedSec = progress && progress.startedAt
+        ? Math.max(0, Math.round((Date.now() - progress.startedAt) / 1000))
+        : null
       const runningText = (() => {
         if (!progress) return ''
         if (progress.phase === 'installing' && progress.total > 0) {
@@ -2328,9 +2392,30 @@ window.__ModuleLoader__.load({
               style: progressPercent !== null ? { width: progressPercent + '%' } : undefined,
             }),
           ),
-          h('span', { className: 'dsh-au-badge run' }, runningText),
+          h('div', { className: 'dsh-au-progressmeta' },
+            h('span', { className: 'dsh-au-badge run' }, runningText),
+            elapsedSec !== null ? h('span', { className: S.hint }, T.progressElapsed.replace('{s}', String(elapsedSec))) : null,
+            props.state?.running === true
+              ? h('button', {
+                  type: 'button',
+                  className: 'dsh-au-btn dsh-au-danger dsh-au-progresscancel',
+                  disabled: cancelling || props.state?.cancelRequested === true,
+                  onClick: () => void doCancel(),
+                }, cancelling || props.state?.cancelRequested === true ? T.progressCancelling : T.progressCancel)
+              : null,
+          ),
+          progress.line ? h('div', { className: 'dsh-au-progressline', title: progress.line, 'aria-live': 'polite' },
+            h('span', { className: 'dsh-au-progresslinelabel' }, T.progressLineLabel),
+            h('span', { className: 'dsh-au-progresslinetext' }, progress.line),
+          ) : null,
         ) : null,
 
+        last?.reloadInactive || (last?.reload === 'restart' && last?.status === 'partial')
+          ? h('div', { className: 'dsh-au-callout warn', role: 'status' },
+              h('strong', null, T.needRestart),
+              h('span', null, T.needRestartHint + (last?.reloadInactive?.names ? '（' + last.reloadInactive.names + '）' : '')),
+            )
+          : null,
         (last?.reason || status !== '')
           ? h('div', { className: S.row },
               last?.reason ? h('p', { className: S.note }, last.reason) : h('span', null),
@@ -3528,6 +3613,9 @@ window.__ModuleLoader__.load({
                                 h('div', { className: S.vrow + (isCurrent ? ' current' : '') },
                                 h('span', { className: S.vnum }, row.version),
                                 isCurrent ? h('span', { className: S.pivot }, T.versionsCurrent) : null,
+                                (Array.isArray(state?.settings?.ignoredVersions) && state.settings.ignoredVersions.includes(item.name + '@' + row.version))
+                                  ? h('span', { className: S.pivot, title: T.versionIgnoredNote }, T.versionIgnored)
+                                  : null,
                                 row.version === listed.latest && !isCurrent ? h('span', { className: S.pivot }, T.versionsLatest) : null,
                                 row.deprecated === true ? h('span', { className: S.dim }, T.versionsDeprecated) : null,
                                 blocked
@@ -3547,6 +3635,24 @@ window.__ModuleLoader__.load({
                                         onClick: () => void clearBad(item.name, row.version),
                                       }, T.versionsBadClear)
                                     : null,
+                                  (() => {
+                                    const key = item.name + '@' + row.version
+                                    const ignored = Array.isArray(state?.settings?.ignoredVersions) && state.settings.ignoredVersions.includes(key)
+                                    return h('button', {
+                                      type: 'button',
+                                      className: 'dsh-au-btn',
+                                      disabled: busy !== '',
+                                      title: ignored ? T.versionUnignore : T.versionIgnore,
+                                      onClick: async () => {
+                                        const all = Array.isArray(state?.settings?.ignoredVersions) ? state.settings.ignoredVersions : []
+                                        const next = ignored ? all.filter((entry) => entry !== key) : [...all, key]
+                                        const sent = await post('state', { ignoredVersions: next })
+                                        if (!sent.ok) setHint(T.versionsFail)
+                                        else setHint(T.versionIgnoredNote)
+                                        await reload()
+                                      },
+                                    }, ignored ? T.versionUnignore : T.versionIgnore)
+                                  })(),
                                   isCurrent
                                     ? null
                                     : h('button', {

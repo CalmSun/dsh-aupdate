@@ -28,6 +28,10 @@
 - **装前备份**：每次升级前把旧版本目录整份备份，可一键恢复；备份、更新记录、运行日志按保留期自动清理。
 - **整包快照（版本 + 配置 + 数据）**：一键记下所有已装插件的版本、它们在 `cordis.patch.yml` 里的配置、以及 `~/.dsh` 下的数据文件；之后一键恢复；**快照可导出成文件、在新设备上导入**，用于换机器或重装后的迁移。版本只装与快照不一致的包，配置整份写回，数据文件原样写回。
 - **健康体检**：多重更新器、补丁条目冲突、工具名冲突、目录缺失四类提示，可按条忽略、随时恢复。
+- **运行进度与取消**：安装阶段在进度条下流式显示 pnpm 最后一行输出与已用时，支持一键取消本轮（会结束 pnpm 子进程树；已落盘的包按磁盘现场如实回报，必要时自动恢复被卸掉的原版本）。
+- **版本级忽略**：在版本列表里把某个版本标成「不自动升级」；自动轮次跳过它，手动仍可切换。
+- **可选的 pnpm 等待收紧**：开关开启后只对本插件拉起的 pnpm 子进程设置更短的重试/超时/并发（1 次重试、20 秒超时、并发 4），不改 profile 的 .npmrc。
+- **更新说明提交兜底**：CHANGELOG 与 GitHub Release 都没有这一版说明时，退回该 tag 的提交记录列表。
 - **安全兜底**：动手前留 profile 快照，串行安装后回读磁盘版本，装失败自动把包救回，兼容性预检在卸载 bundle 之前完成。
 - **一键卸载**：版本页直接删除插件，与安装同一条通道、同一把锁。
 
@@ -42,7 +46,7 @@ https://github.com/CalmSun/dsh-aupdate
 或者用命令行装到指定的 profile：
 
 ```sh
-dsh plugin --profile desktop add dsh-aupdate@1.0.6
+dsh plugin --profile desktop add dsh-aupdate@1.0.7
 ```
 
 装完重启 DSH 一次（宿主半边需要新一世代才加载），之后在插件页 `dsh-aupdate` 那一行里改设置。
@@ -52,7 +56,7 @@ dsh plugin --profile desktop add dsh-aupdate@1.0.6
 
 | 项目 | 当前依据 |
 | --- | --- |
-| 源码版本 | `1.0.6` · 以 [package.json](package.json) 为准 |
+| 源码版本 | `1.0.7` · 以 [package.json](package.json) 为准 |
 | 分发方式 | `npm` · [Releases](https://github.com/CalmSun/dsh-aupdate/releases) |
 | DSH 兼容声明 | `engines.dsh: >=0.2.0-rc.1` |
 | 本轮实测宿主 | DSH `0.3.0-rc.2`（隔离 profile 与桌面 profile） |
