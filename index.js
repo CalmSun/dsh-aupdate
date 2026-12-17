@@ -204,6 +204,12 @@ function makeLogTemplates(lang) {
     hotApply: (state, reason) => (zh
       ? `就地生效 → ${status(state)}${reason ? '：' + reason : ''}`
       : `Hot apply → ${status(state)}${reason ? ': ' + reason : ''}`),
+    hotApplyRetry: (count, names) => (zh
+      ? `就地生效首次没有完成（${count} 个条目未激活${names ? '：' + names : ''}），再试一次`
+      : `Hot apply did not finish at first (${count} inactive entr${Number(count) === 1 ? 'y' : 'ies'}${names ? ': ' + names : ''}); retrying once`),
+    hotApplyInactive: (count, names, detail) => (zh
+      ? `宿主报告 ${count} 个条目未激活${names ? '（' + names + '）' : ''}${detail ? '：' + detail : ''}`
+      : `Host reported ${count} inactive entr${Number(count) === 1 ? 'y' : 'ies'}${names ? ' (' + names + ')' : ''}${detail ? ': ' + detail : ''}`),
     cycle: (mode, state, reason) => (zh
       ? `本轮${mode === 'check' ? '检查' : '更新'} → ${status(state)}：${reason}`
       : `Cycle ${mode === 'check' ? 'check' : 'update'} → ${status(state)}: ${reason}`),
@@ -395,6 +401,9 @@ function makeReasonTemplates(lang) {
     reloadPending: (reason) => (zh
       ? `有改动需要重启 DSH 后才生效（${reason}）`
       : `Some changes will apply only after restarting DSH (${reason})`),
+    reloadInactive: (count, names, detail) => (zh
+      ? `热生效未完成：${count} 个插件条目没有恢复运行${names ? '（' + names + '）' : ''}${detail ? '：' + detail : ''}；已安装的新版本已经写入磁盘，请重启 DSH 并确认这些条目是否恢复`
+      : `Hot apply incomplete: ${count} plugin entr${Number(count) === 1 ? 'y' : 'ies'} did not come back${names ? ' (' + names + ')' : ''}${detail ? ': ' + detail : ''}; installed versions are on disk — restart DSH and check whether those entries recover`),
     rollbackRestart: () => (zh ? '回滚完成，重启后生效' : 'Rollback done; applies after restart'),
     lockHeld: (holder, age) => (zh
       ? `另一个进程正在装（${holder || '看不见持有者'}${typeof age === 'number' ? `，${age} 分钟前` : ''}）`
@@ -1051,6 +1060,11 @@ function readLastRun() {
     updates: updateList(raw.updates),
     installed: textList(raw.installed),
     reload: typeof raw.reload === 'string' ? raw.reload : 'none',
+    reloadInactive: raw.reloadInactive !== null && typeof raw.reloadInactive === 'object' ? {
+      count: Number.isFinite(Number(raw.reloadInactive.count)) ? Number(raw.reloadInactive.count) : 0,
+      names: typeof raw.reloadInactive.names === 'string' ? raw.reloadInactive.names : '',
+      entries: Array.isArray(raw.reloadInactive.entries) ? raw.reloadInactive.entries.filter((item) => typeof item === 'string') : [],
+    } : null,
     // 0.6.2 及更早存的是句子；0.6.3 起是 { code, args }，两种都要能读。
     reason: typeof raw.reason === 'string'
       ? raw.reason
@@ -1881,7 +1895,13 @@ async function switchVersion(ctxRef, pkgName, version) {
     //  blocked —— 宿主有 warning（例如某个 entry 没激活），插件处于半加载
     //  restart —— 宿主明说这次改动要重启才生效
     // 只看 failed 会漏掉 blocked：盘上是新版本、内存里是坏的，而界面还报「已切换」。
-    const applyFailed = reload !== null && (reload.status === 'failed' || reload.status === 'blocked')
+    // 例外：reloadInactive（其他条目在 pnpm 重排依赖后没恢复）不代表这一个版本加载不起来——
+    // 包已装入并落盘，只是要重启宿主让那些条目恢复，不能因此把它退回旧版并拉黑。
+    const applyFailed = reload !== null && (reload.status === 'failed' || (reload.status === 'blocked' && reload.reason?.code !== 'reloadInactive'))
+    const reloadInactive = reload !== null && reload.status === 'restart' && reload.reason?.code === 'reloadInactive'
+    if (reloadInactive) {
+      writeLog('hotApplyInactive', [reload.reason.args?.[0] ?? '?', reload.reason.args?.[1] ?? '', oneLine(reload.warnings?.[0] ?? '', 2000)])
+    }
     if (applyFailed) {
       writeLog('switchApplyFailed', [pkgName, version, current ?? '?', reload.reason ?? ''])
       if (current !== null && current !== version) {
@@ -4161,6 +4181,32 @@ function activeEntryIds(ctx) {
  * 就地换掉插件代码。只用公开契约：reconcileProfile 做换，runExclusive 排队。
  * 服务不在、或换的过程中抛错，都退化成「已装好，等重启」，绝不让宿主崩。
  */
+/**
+ * 识别宿主 app-boot 的「条目没有激活」异常。
+ *
+ * DSH 0.3 的 hmr.reconcileProfile 在重组后若发现 required 或本次新失败的 Loader 条目，
+ * 会抛出 `dsh: warning: N entries did not activate\n...`（message 带 `warning:` 前缀只是
+ * activationDiagnostic 的固定格式，实际是抛错）。这类失败的性质是「包已经装好、
+ * 个别插件条目在重载瞬间没起来」，和「插件本身加载失败」是两回事，必须分开报告。
+ * 返回 null 表示不是这一类错误。
+ */
+function activationFailureOf(error) {
+  const raw = String(error?.message ?? error ?? '')
+  const head = /^(?:dsh:\s*)?warning:\s*(\d+)\s+entr(?:ies|y)\s+did\s+not\s+activate\b[^\n]*/iu.exec(raw)
+  if (head === null) return null
+  const count = Number(head[1])
+  const lines = raw.split(/\r?\n/u).slice(1).map((line) => line.trim()).filter((line) => line !== '')
+  const entries = []
+  for (const line of lines) {
+    // 形如 `rea-mcp (@deepseek-ai/dsh-mcp-client): failed to import: Error: ...`
+    const m = /^([^\s(]+)\s+\(([^)]+)\)\s*:\s*(.+)$/u.exec(line)
+    if (m !== null) entries.push({ id: m[1], name: m[2], detail: m[3] })
+    else entries.push({ id: '', name: '', detail: line })
+  }
+  const names = entries.map((entry) => entry.id || entry.name).filter((item) => item !== '')
+  return { count: Number.isFinite(count) && count > 0 ? count : entries.length, entries, names, text: raw }
+}
+
 async function hotApply(ctx, requiredBefore) {
   const hmr = serviceOf(ctx, 'hmr')
   if (hmr === null || typeof hmr.reconcileProfile !== 'function' || typeof hmr.runExclusive !== 'function') {
@@ -4180,9 +4226,16 @@ async function hotApply(ctx, requiredBefore) {
       resolvePromise(null)
     }, RELOAD_TIMEOUT_MS)
   })
+  // 热重载遇到「条目未激活」时再试的次数与退避。宿主重新解析被 pnpm 提升过的依赖可能
+  // 需要一次新的导入机会；但重试不是万能的，仍失败就如实报告并建议重启，不无限重试。
+  const APPLY_RETRY_MAX = 1
+  const APPLY_RETRY_DELAY_MS = 800
+  let attempt = 0
+  let inactive = null
+  let inactiveTries = 0
   try {
     let result = null
-    for (let attempt = 0; ; attempt += 1) {
+    while (true) {
       try {
         result = await Promise.race([run(), timeout])
         if (timedOut) return { status: 'applying', reason: { code: 'reloadApplying' } }
@@ -4193,7 +4246,31 @@ async function hotApply(ctx, requiredBefore) {
             setTimeout(resolvePromise, 250 * (attempt + 1))
           })
           if (timedOut) return { status: 'applying', reason: { code: 'reloadQueued' } }
+          attempt += 1
           continue
+        }
+        const parsed = activationFailureOf(error)
+        if (parsed !== null) {
+          inactive = parsed
+          inactiveTries += 1
+          if (inactiveTries <= APPLY_RETRY_MAX && !timedOut) {
+            writeLog('hotApplyRetry', [parsed.count, parsed.names.join('、')])
+            await new Promise((resolvePromise) => { setTimeout(resolvePromise, APPLY_RETRY_DELAY_MS) })
+            if (timedOut) return { status: 'applying', reason: { code: 'reloadApplying' } }
+            continue
+          }
+          // 重试用尽：包已装好、只是个别条目没恢复，属于「需重启」而不是安装失败。
+          // 原因里保留条目清单与首条细节；完整原文另放 errors，供日志与排查。
+          return {
+            status: 'restart',
+            reason: {
+              code: 'reloadInactive',
+              args: [parsed.count, parsed.names.join('、'), oneLine(parsed.entries[0]?.detail ?? '', 240)],
+            },
+            warnings: [oneLine(parsed.text, 2000)],
+            entries: parsed.entries.map((entry) => entry.id).filter((id) => id !== ''),
+            attempts: inactiveTries,
+          }
         }
         throw error
       }
@@ -4422,6 +4499,8 @@ async function runCycle(mode, ctxRef, options = {}) {
       updates: report.updates.map((item) => ({ name: item.name, from: item.current ?? '', to: item.target })),
       installed: report.installed.map((item) => item.name + '@' + item.version + (item.ok ? '' : ' !failed')),
       reload: report.reload?.status ?? 'none',
+      // 热生效未完成且原因是「个别条目没恢复」时，单独存下条目清单，界面与后续排查都能用。
+      reloadInactive: report.reload?.inactive ?? null,
       reason: report.reason,
       snapshot: report.snapshot,
     }
@@ -4602,6 +4681,13 @@ async function applyUpdates(ctxRef, report, settings, runner, profileDir, profil
       return report
     }
     report.reload = await hotApply(ctxRef.ctx, requiredBefore)
+    // 就地生效没有完全成功但新版本已全部写入磁盘：单独记录，原因写清楚是哪几个条目没恢复，
+    // 不要把「已安装 4 个」报成「安装失败」。
+    if (report.reload.status === 'restart' && report.reload.reason?.code === 'reloadInactive') {
+      const parsed = report.reload.reason
+      writeLog('hotApplyInactive', [report.reload.reason.args?.[0] ?? '?', report.reload.reason.args?.[1] ?? '', oneLine(report.reload.warnings?.[0] ?? '', 2000)])
+      report.reload.inactive = { count: parsed.args?.[0] ?? 0, names: parsed.args?.[1] ?? '', entries: report.reload.entries ?? [] }
+    }
     writeLog('hotApply', [report.reload.status, report.reload.reason ?? ''])
     report.reason = { code: 'installedWith', args: [okCount, report.reload.reason] }
     if (report.reload.status === 'failed') report.status = 'failed'
@@ -4931,6 +5017,7 @@ function settingsSnapshot(config, ctxRef, lang) {
       blocked: Array.isArray(lastRun.blocked) ? lastRun.blocked : [],
       deferred: Array.isArray(lastRun.deferred) ? lastRun.deferred : [],
       reload: lastRun.reload,
+      reloadInactive: lastRun.reloadInactive ?? null,
       snapshot: lastRun.snapshot ?? '',
     },
     // 设置页把已装插件列成勾选框，用户勾就行，不用照着手抄包名。

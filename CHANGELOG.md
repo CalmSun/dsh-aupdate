@@ -9,6 +9,31 @@
 > `package.json`（是拿前一个提交的状态发布的）。因此它们**没有对应的 git tag 与 Release**，
 > 也不在下面的 `## [x.y.z]` 列表里。要装请用 npm 版本号，或直接装 latest。
 
+## [1.0.6] — 2026-12-17
+
+修正就地生效（hotApply）对宿主「条目未激活」异常的判定：pkg 已经全部装好、只是个别插件条目在重载瞬间没恢复时，不再把整轮报成「失败」。
+
+### 背景
+
+2026-12-17 15:08 的一轮自动更新里，dsh-cost-meter、dsh-providers-hub、dsh-tokenbank、dshmarket 四个包均已安装成功并写入磁盘，但随后的就地生效被记为失败：宿主 `hmr.reconcileProfile` 抛出 `dsh: warning: 2 entries did not activate rea-mcp (@deepseek-ai/dsh-mcp-client): failed to import: Error: ENOENT … dsh-mcp-client\node_modules\@deepseek-ai\schemastery\lib\index.mjs argus-mcp (…)`。这次 pnpm 批量更新把 `@deepseek-ai/schemastery` 从嵌套目录提升到 profile 顶层，运行中的进程仍按旧路径解析导致两条 MCP 配置未能重新激活。
+
+### 修复
+
+- **识别宿主的激活拒绝**：新增 `activationFailureOf(error)`，从错误文本解析条目数、每个条目的 `id (name): detail`，完整原文保留（上限 2000 字符）而不是只留 400 字符截断。
+- **有限重试**：`hotApply` 第一次遇到这类异常时，等待 800ms 后再调用一次 `reconcileProfile`；成功则照常返回 `done`。
+- **重试用尽如实报需重启**：返回 `status: 'restart'`、`reason: { code: 'reloadInactive', args: [数量, 条目名列表, 首条细节] }`，并带 `entries` 清单与 `warnings`。`applyUpdates` 因此把整轮标为 `partial`（部分完成）而不是 `failed`，结果原因写明「热生效未完成：N 个插件条目没有恢复运行（…）；已安装的新版本已经写入磁盘，请重启 DSH…」。真正的异常（例如 `HMR is disposed`）仍是 `failed`，不重试。
+- **持久化与界面**：`lastRun` 新增 `reloadInactive: { count, names, entries }`，`readLastRun` 与 `/state` 的 `lastRun` 一并透出；日志模板新增 `hotApplyRetry` 与 `hotApplyInactive`（中英文）。
+- **切换版本不误伤**：`switchVersion` 不再把 `reloadInactive` 当作该版本「加载不起来」而自动退回并拉黑；它属于宿主重载其它条目时的环境问题，包本身已装入并落盘。
+
+### 测试
+
+- 新增 `aupdate-106-test.mjs`（19 条断言）：首次未激活重试一次成功→done 且 reconcile 调两次；两次都未激活→restart + reloadInactive（条目数 2、名字 `rea-mcp、argus-mcp`、entries 数组、完整原文保留）；普通异常仍 failed 且不重试；warnings/pending/restartReason 语义不变；源码标记。
+- `node --check`、`tools/check-repository.mjs`、`tools/check-admit-request.mjs` 与全部 31 个 `aupdate-*.mjs` 通过。
+
+### 说明
+
+- 这次现象的上游原因是宿主 HMR 与 pnpm 重新提升依赖后的 Node 模块解析缓存不一致；插件侧只能如实报告并有限重试，不能保证重试一定成功。若仍显示 `reloadInactive`，请完全重启 DSH 后确认条目是否恢复。
+
 ## [1.0.5] — 2026-12-16
 
 界面动效与加载体验打磨、轮询与渲染的性能优化，并修两处小问题。所有动效只改 `transform` / `opacity` / 颜色，不触发布局，且完整支持 `prefers-reduced-motion`。
