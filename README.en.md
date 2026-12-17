@@ -12,7 +12,11 @@
 
 ![Versions tab](assets/screenshot-1-versions.png)
 
-The **Versions** tab in the plugins page is the main screen: toolbar, four status numbers, plugin list, update history, run log, about.
+The **Versions** tab in the plugins page is the main screen: toolbar, four status numbers, plugin list, update history, run log, about. Captured from the running 1.0.7 UI, cropped to the plugin area only.
+
+![Per-version ignore](assets/screenshot-5-version-ignore.png)
+
+Expand any plugin to see its published versions; each row can be marked "do not auto-upgrade" and restored at any time.
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/feature-1-en-dark.svg"><img src="docs/assets/feature-1-en-light.svg" width="260" alt="Scheduled checks: dist-tags only"></picture>
@@ -46,7 +50,7 @@ https://github.com/CalmSun/dsh-aupdate
 Or from the command line for a profile you control:
 
 ```sh
-dsh plugin --profile desktop add dsh-aupdate@1.0.7
+dsh plugin --profile desktop add dsh-aupdate@1.0.8
 ```
 
 Restart DSH once afterwards (the host half loads on the next generation); then change settings from the `dsh-aupdate` row in the plugins page. The plugin queues itself last so it cannot swap itself out mid-update.
@@ -55,7 +59,7 @@ Restart DSH once afterwards (the host half loads on the next generation); then c
 
 | Item | Current source of truth |
 | --- | --- |
-| Source version | `1.0.7` · see [package.json](package.json) |
+| Source version | `1.0.8` · see [package.json](package.json) |
 | Distribution | `npm` · [Releases](https://github.com/CalmSun/dsh-aupdate/releases) |
 | Declared DSH range | `engines.dsh: >=0.2.0-rc.1` |
 | Host tested this release | DSH `0.3.0-rc.2` (isolated profile and desktop profile) |

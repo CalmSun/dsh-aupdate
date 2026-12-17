@@ -87,7 +87,11 @@ function clearProgress() {
 }
 
 function cancelActiveRun() {
-  if (running === null) return false
+  if (running === null && activeChildren.size === 0) return false
+  // 「正在生效」（热重载）阶段没有可中断的子进程，硬取消只会在界面上假装正在取消。
+  // 只有检查扫描与安装阶段可以取消。
+  const phase = progress?.phase ?? ''
+  if (typeof running !== 'undefined' && running !== null && phase !== '' && phase !== 'checking' && phase !== 'installing' && activeChildren.size === 0) return false
   cancelRequested = true
   for (const waiter of [...cancelWaiters]) { try { waiter() } catch {} }
   for (const child of [...activeChildren]) {
@@ -403,7 +407,10 @@ function makeReasonTemplates(lang) {
     noDeps: () => (zh ? '这个 profile 里没有可检查的依赖' : 'No dependencies to check in this profile'),
     noUpdates: () => (zh ? '没有可更新的插件' : 'No updatable plugins'),
     versionIgnored: (version) => (zh ? `已忽略 ${version} 这个版本` : `Version ${version} is ignored`),
-    runCancelled: (n) => (zh ? `本轮已取消，已装好 ${n} 个（未做热生效，重启后生效）` : `Cancelled; ${n} installed (not hot-applied, applies after restart)`),
+    runCancelled: (n) => (n > 0
+      ? (zh ? `本轮已取消，已装好 ${n} 个（未做热生效，重启后生效）` : `Cancelled; ${n} installed (not hot-applied, applies after restart)`)
+      : (zh ? '本轮已取消，没有安装任何插件' : 'Cancelled; nothing was installed')),
+    runCancelledScan: () => (zh ? '本轮检查已取消，没有安装任何插件' : 'Check cancelled; nothing was installed'),
     checkOnly: () => (zh ? '只查不装' : 'Check only'),
     gated: (reasons) => (zh
       ? `${listOf(reasons, sep)}，这一轮不安装`
@@ -2500,7 +2507,7 @@ async function installBatch(runner, profileName, profileDir, batch, registry = '
     const onDisk = installedVersion(profileDir, item.name, null)
     const from = before.get(item.name) ?? null
     if (onDisk === item.version) {
-      outcomes.push({ name: item.name, version: item.version, ok: true, detail: oneLine(item.name + '：' + tail, 600) })
+      outcomes.push({ name: item.name, version: item.version, ok: true, cancelled: result.cancelled === true, detail: oneLine(item.name + '：' + tail, 600) })
       continue
     }
     if (from !== null && onDisk === null) {
@@ -4505,11 +4512,13 @@ async function runCycle(mode, ctxRef, options = {}) {
     const lagged = []
     const blocked = []
     for (let i = 0; i < deps.length; i += FETCH_CONCURRENCY) {
+      if (cancelRequested) break
       // 每批之间让出一次事件循环：同步读 package.json 和结果合批都在主线程上，
       // 一口气跑完 24 个包会让界面掉帧。setImmediate 只让一次，代价可以忽略。
       if (i > 0) await new Promise((settle) => setImmediate(settle))
       const batch = deps.slice(i, i + FETCH_CONCURRENCY)
       const answers = await Promise.all(batch.map(async (dep) => {
+        if (cancelRequested) return null
         const current = installedVersion(profileDir, dep.name, dep.spec)
         try {
           // 换了源就按那个源查：缓存键带 base，两个源的答案不会串。
@@ -4568,6 +4577,13 @@ async function runCycle(mode, ctxRef, options = {}) {
     report.lagged = lagged
     report.blocked = blocked
     writeLog('checked', [report.checked, report.updates.length])
+    // 扫描阶段被取消：立刻结束这一轮，不进入安装，也不把「已取消」写成「没有更新」。
+    if (cancelRequested) {
+      report.status = 'cancelled'
+      report.reload = { status: 'skipped', reason: { code: 'runCancelledScan' } }
+      report.reason = { code: 'runCancelledScan' }
+      return report
+    }
     if (report.updates.length === 0) {
       report.reason = { code: 'noUpdates' }
       return report
@@ -4678,6 +4694,12 @@ async function applyUpdates(ctxRef, report, settings, runner, profileDir, profil
     // 返回 null（单包、有自身、目录被占）就退回下面的逐包路径，行为与旧版一致。
     const batchTargets = ordered.map((update) => ({ name: update.name, version: update.target }))
     let batchDone = false
+    if (batchTargets.length > 1 && cancelRequested) {
+      report.status = 'cancelled'
+      report.reload = { status: 'skipped', reason: { code: 'runCancelledScan' } }
+      report.reason = { code: 'runCancelledScan' }
+      return report
+    }
     if (batchTargets.length > 1) {
       setProgress({ phase: 'installing', index: batchTargets.length, total, name: '', line: '', startedAt: progress?.startedAt ?? Date.now() })
       writeLog('installingBatch', [batchTargets.length, batchTargets.map((item) => item.name).join('、')])
@@ -4753,6 +4775,7 @@ async function applyUpdates(ctxRef, report, settings, runner, profileDir, profil
       }
     }
     if (!batchDone) for (let i = 0; i < ordered.length; i += 1) {
+      if (cancelRequested) break
       const update = ordered[i]
       // 每装一个之前更新一次进度；日志也写一行，日志卡片里能看到同样的话。
       setProgress({ phase: 'installing', index: i + 1, total, name: update.name, line: '', startedAt: Date.now() })
@@ -5185,6 +5208,8 @@ function settingsSnapshot(config, ctxRef, lang) {
     progress: progress === null ? null : { ...progress },
     running: running !== null,
     cancelRequested: running !== null && cancelRequested === true,
+    // 只有检查/安装阶段能取消；生效阶段子进程已退出，界面据此隐藏取消按钮。
+    cancellable: running !== null && progress !== null && (progress.phase === 'checking' || progress.phase === 'installing'),
     lastRun: lastRun === null ? null : {
       status: lastRun.status,
       reason: renderReason(lastRun.reason, lang),
@@ -5644,7 +5669,7 @@ function registerRoutes(scope, ctxRef) {
   }
 }
 
-export { snapshotPackageRows, collectDataFiles, dataOwnerOf, dataHome, cleanBackupRoot, versionSnapshotRoot, backupRoot, exportsRoot, exportVersionSnapshot, deleteVersionSnapshot, deletePackageBackup, importVersionSnapshot, createVersionSnapshot, listVersionSnapshots, restoreVersionSnapshot, versionSnapshotFile, dataNameKeys, dataFilesOf, aupdateHome, restoreManifests, splitAnswers, policyRejectionOf, installBatch, installOne, compareVersions, satisfiesRange, dshRequirementOf, dshRequirementOk, upgradeVerdict, pickRollbackTarget, readHistory, historyPath, distTagFor, cliRunner, dependencyList, installedVersion, registryTags, hotApply, runCycle, settingsOf, readOverrides, writeOverrides, takeProfileLock, releaseProfileLock, sessionAgeMinutes, activityReasons, settingsSnapshot, snapshotProfile, snapshotRoot, pruneSnapshots, nextDelayMinutes, readLogTail, logPath, pruneAll, pruneHistory, pruneLog, conflictsOf, conflictKey, applyConflictIgnore, healthOf, backupPackage, listBackups, pidAlive, looksLikeManager, toolNamesOf, pruneBackupsByAge, repositoryOf, extractVersionNotes, releaseNotesOf, admitRequest, activationFailureOf, fastFetchEnv, buildApprovalOf, cancelActiveRun }
+export { snapshotPackageRows, collectDataFiles, dataOwnerOf, dataHome, cleanBackupRoot, versionSnapshotRoot, backupRoot, exportsRoot, exportVersionSnapshot, deleteVersionSnapshot, deletePackageBackup, importVersionSnapshot, createVersionSnapshot, listVersionSnapshots, restoreVersionSnapshot, versionSnapshotFile, dataNameKeys, dataFilesOf, aupdateHome, restoreManifests, splitAnswers, policyRejectionOf, installBatch, installOne, compareVersions, satisfiesRange, dshRequirementOf, dshRequirementOk, upgradeVerdict, pickRollbackTarget, readHistory, historyPath, distTagFor, cliRunner, dependencyList, installedVersion, registryTags, hotApply, runCycle, settingsOf, readOverrides, writeOverrides, takeProfileLock, releaseProfileLock, sessionAgeMinutes, activityReasons, settingsSnapshot, snapshotProfile, snapshotRoot, pruneSnapshots, nextDelayMinutes, readLogTail, logPath, pruneAll, pruneHistory, pruneLog, conflictsOf, conflictKey, applyConflictIgnore, healthOf, backupPackage, listBackups, pidAlive, looksLikeManager, toolNamesOf, pruneBackupsByAge, repositoryOf, extractVersionNotes, releaseNotesOf, admitRequest, activationFailureOf, fastFetchEnv, buildApprovalOf, cancelActiveRun, runOnce }
 
 export function apply(ctx, config) {
   const ctxRef = { ctx, config }

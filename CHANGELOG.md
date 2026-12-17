@@ -9,6 +9,24 @@
 > `package.json`（是拿前一个提交的状态发布的）。因此它们**没有对应的 git tag 与 Release**，
 > 也不在下面的 `## [x.y.z]` 列表里。要装请用 npm 版本号，或直接装 latest。
 
+## [1.0.8] — 2026-12-17
+
+在真实重启后的 DSH 1.0.7 界面与路由上实测发现并修复几处取消/提示缺陷，同时更新展示截图与文档。
+
+### 修复（实测发现）
+
+- **扫描阶段取消不生效**：1.0.7 的取消只在 pnpm 子进程存在时起作用；点「检查并安装」后的扫描阶段（约 10 秒）点「取消本轮」只会把 `cancelRequested` 置真，扫描仍会跑完，更新轮次甚至继续进入安装路径。现在每批开始与每个包查询前都检查取消信号，取消后立即停止后续查询；状态记为 `cancelled`，原因 `runCancelledScan`（新增中英文模板），不进入安装，也不会被写成「没有更新」。
+- **热生效阶段仍显示取消按钮**：`applying` 阶段子进程已退出，点取消没有可中断的对象。`cancelActiveRun()` 现在只在 `checking` / `installing` 阶段返回 true；`/state` 新增 `cancellable` 字段，界面据此隐藏取消按钮，`runCancelled` 原因区分「已装好 N 个」与「没有安装任何插件」。
+- **取消时已落盘的批量安装结果未标 `cancelled`**：`installBatch` 中落盘版本等于目标版本的包现在也带 `cancelled: result.cancelled === true`，与逐包路径一致，结果卡能如实显示取消时哪些已装好。
+- **恢复「自动升级」后提示文案仍是旧状态**：版本行点「恢复自动升级此版」成功后会一直显示「此版本被标记为不自动升级」的提示；现在按操作结果显示新的 `versionUnignoredNote`（中英文）。
+- **`cancelActiveRun()` 在直接驱动 `runOnce` 时被空闲守卫短路**：仅当既没有运行中的轮次也没有活动子进程时才返回 false；有活动子进程即可取消。恢复命令 `ignoreCancel` 不受取消信号影响，已在真实 Windows 子进程上测试。
+
+### 展示与文档
+
+- 重新截取运行中 1.0.7 的界面截图，并只裁取右侧插件区域（1160×956），去掉侧栏、账户名、会话列表、个人目录路径等无关信息；替换 `assets/screenshot-1-versions.png`、`assets/screenshot-2-settings.png`，新增 `assets/screenshot-5-version-ignore.png`，移除含个人路径信息的旧截图 `screenshot-3-exclude.png`、`screenshot-4-history-log.png`。
+- README 中英文嵌入主界面与版本级忽略截图；`docs/guide.zh-CN.md` 与 `docs/guide.en.md` 补充 `fastFetch`、`ignoredVersions` 设置说明与「安装过程、取消与诊断」章节；`package.json` 描述与关键词更新到当前能力面。
+- 新增/扩充测试 `aupdate-107-test.mjs`（由 23 条增至 34 条）：真实 `cmd.exe` 子进程流式输出与取消、`ignoreCancel` 恢复、扫描阶段取消提前结束且不进入安装、各静态标记。
+
 ## [1.0.7] — 2026-12-17
 
 按竞品调研优先级补齐「安装过程可观测可取消、pnpm 等待优化、版本级忽略、需重启提示、说明兜底与构建批准提示」。

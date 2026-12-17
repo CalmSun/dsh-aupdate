@@ -69,8 +69,20 @@ https://github.com/CalmSun/dsh-aupdate
 | `maxPerCycle` | `0` | 一轮最多装几个，0 表示不限 |
 | `sessionIdleMinutes` | `2` | 会话静默多少分钟才算闲，0 表示只看子任务 |
 | `notify` | `true` | 发现可更新版本时在右下角提醒，列出插件与版本 |
+| `fastFetch` | `false` | 只对本插件拉起的 pnpm 子进程收紧网络等待：重试 1 次、单次超时 20 秒、网络并发 4（通过 `pnpm_config_*` 环境变量注入，不改 `.npmrc` 或 `pnpm-workspace.yaml`） |
+| `ignoredVersions` | `[]` | 版本级忽略清单（`包名@版本`，最多 500 条）；自动检查跳过这些目标版本（原因 `versionIgnored`），手动切换仍可使用。版本列表每行的「不自动升级此版 / 恢复自动升级此版」按钮直接维护它 |
 | `historyRetentionDays` | `3` | 更新记录保留天数，0 = 永久 |
 | `logRetentionDays` | `3` | 运行日志保留天数，0 = 永久 |
+
+### 安装过程、取消与错误提示（1.0.7 起）
+
+- 安装/热生效期间，进度条下方流式显示 pnpm 最新一行输出和已用时；`/state` 的 `progress.line` 只带当前一行，不累积整段输出。
+- 「取消本轮」调用 `POST /api/dsh-aupdate/run/cancel`。只有 `checking`（扫描检查）和 `installing`（安装）阶段可以取消；`applying`（热生效）阶段没有可中断的子进程，界面会隐藏取消按钮。
+- 扫描阶段取消：当前批次返回后立即停止，不再查后面的包，状态记为 `cancelled`，原因 `runCancelledScan`，不会进入安装，也不会写成「没有更新」。
+- 安装阶段取消：Windows 上向子进程树发 `taskkill /PID <pid> /T /F`，其他平台 SIGTERM→SIGKILL。取消后逐个回读磁盘：已落盘的包保留并记成功（标 `cancelled`）；被卸掉的旧版本自动恢复，恢复命令带 `ignoreCancel` 不受取消信号误杀；未装好的不计失败抑制；本轮跳过热生效，结果标为 `cancelled` 或 `partial`，原因 `runCancelled` 写明已装好几个。
+- 热生效期间或重启后个别条目未激活：1.0.6 起 `hotApply` 会等 800ms 重试一次，仍失败则整轮记为 `partial`、原因 `reloadInactive` 并保存 `lastRun.reloadInactive`；界面在结果卡显示「需重启 DSH」提示块并列出未恢复条目。重启后宿主重新加载模块即恢复。
+- pnpm 输出提示构建脚本待批准（`allowBuilds` / `Ignored build scripts` / `onlyBuiltDependencies` 等）：失败详情前会附加「需要批准构建脚本：包名…」提示，插件不会自动改配置。
+- 更新说明顺序：CHANGELOG.md → GitHub Release（多种 tag 命名）→ 该版本 tag 指向的提交标题列表（GitHub commits API，最多 20 条，`source: commits`）。
 
 ## 定期清理
 

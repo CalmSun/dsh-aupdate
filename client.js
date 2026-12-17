@@ -149,6 +149,7 @@ window.__ModuleLoader__.load({
         versionUnignore: '恢复自动升级此版',
         versionIgnored: '已忽略此版本',
         versionIgnoredNote: '此版本被标记为不自动升级，手动仍可切换',
+        versionUnignoredNote: '已恢复这一版的自动升级检查',
         needRestart: '需重启 DSH',
         needRestartHint: '新版本已装到磁盘，但个别插件条目在热生效时未恢复运行；请完全退出并重新打开 DSH。',
         cancelHint: '已取消，安装子进程已停止；已落盘的包会留在结果里',
@@ -463,6 +464,7 @@ window.__ModuleLoader__.load({
         versionUnignore: 'Auto-upgrade this again',
         versionIgnored: 'Ignored version',
         versionIgnoredNote: 'Marked to skip in automatic updates; you can still switch manually',
+        versionUnignoredNote: 'Automatic updates will consider this version again',
         needRestart: 'Restart DSH needed',
         needRestartHint: 'The new package is on disk, but some plugin entries did not come back after hot apply; fully quit and reopen DSH.',
         cancelHint: 'Cancelled: the install child process was stopped; packages already written stay in the result',
@@ -2395,7 +2397,7 @@ window.__ModuleLoader__.load({
           h('div', { className: 'dsh-au-progressmeta' },
             h('span', { className: 'dsh-au-badge run' }, runningText),
             elapsedSec !== null ? h('span', { className: S.hint }, T.progressElapsed.replace('{s}', String(elapsedSec))) : null,
-            props.state?.running === true
+            props.state?.running === true && props.state?.cancellable !== false
               ? h('button', {
                   type: 'button',
                   className: 'dsh-au-btn dsh-au-danger dsh-au-progresscancel',
@@ -3648,7 +3650,7 @@ window.__ModuleLoader__.load({
                                         const next = ignored ? all.filter((entry) => entry !== key) : [...all, key]
                                         const sent = await post('state', { ignoredVersions: next })
                                         if (!sent.ok) setHint(T.versionsFail)
-                                        else setHint(T.versionIgnoredNote)
+                                        else setHint(ignored ? T.versionUnignoredNote : T.versionIgnoredNote)
                                         await reload()
                                       },
                                     }, ignored ? T.versionUnignore : T.versionIgnore)

@@ -12,7 +12,11 @@
 
 ![版本管理](assets/screenshot-1-versions.png)
 
-「插件」页顶栏的**版本管理**是主界面：工具条、四格现状数字、插件列表、更新记录、运行日志、关于。
+「插件」页顶栏的**版本管理**是主界面：工具条、四格现状数字、插件列表、更新记录、运行日志、关于。以上为 1.0.7 运行界面实拍，截图只裁取插件区域。
+
+![版本级忽略](assets/screenshot-5-version-ignore.png)
+
+展开任一插件的版本列表，每个版本旁都可以标记「不自动升级此版」；已忽略的版本带徽标，可随时恢复。
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/feature-1-zh-CN-dark.svg"><img src="docs/assets/feature-1-zh-CN-light.svg" width="260" alt="定时检查: 只读 dist-tags"></picture>
@@ -46,7 +50,7 @@ https://github.com/CalmSun/dsh-aupdate
 或者用命令行装到指定的 profile：
 
 ```sh
-dsh plugin --profile desktop add dsh-aupdate@1.0.7
+dsh plugin --profile desktop add dsh-aupdate@1.0.8
 ```
 
 装完重启 DSH 一次（宿主半边需要新一世代才加载），之后在插件页 `dsh-aupdate` 那一行里改设置。
@@ -56,7 +60,7 @@ dsh plugin --profile desktop add dsh-aupdate@1.0.7
 
 | 项目 | 当前依据 |
 | --- | --- |
-| 源码版本 | `1.0.7` · 以 [package.json](package.json) 为准 |
+| 源码版本 | `1.0.8` · 以 [package.json](package.json) 为准 |
 | 分发方式 | `npm` · [Releases](https://github.com/CalmSun/dsh-aupdate/releases) |
 | DSH 兼容声明 | `engines.dsh: >=0.2.0-rc.1` |
 | 本轮实测宿主 | DSH `0.3.0-rc.2`（隔离 profile 与桌面 profile） |

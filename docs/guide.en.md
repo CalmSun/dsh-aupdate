@@ -98,8 +98,20 @@ A successful install clears the record.
 | `maxPerCycle` | `0` | Installs per cycle; 0 means no limit |
 | `sessionIdleMinutes` | `2` | Session must be quiet this long to count as idle; 0 judges by subagents only |
 | `notify` | `true` | Announce available updates in the bottom-right corner, with plugin names and versions |
+| `fastFetch` | `false` | Tightens network waits only for the pnpm child processes this plugin starts: 1 retry, 20s timeout, network concurrency 4 (injected through `pnpm_config_*` env vars; your `.npmrc` and `pnpm-workspace.yaml` are untouched) |
+| `ignoredVersions` | `[]` | Per-version ignore list (`name@version`, up to 500 entries); automatic checks skip these target versions (`versionIgnored`) while manual switching still works. Maintained by the "Do not auto-upgrade / Auto-upgrade this again" button on each version row |
 | `historyRetentionDays` | `3` | History retention in days; 0 = forever |
 | `logRetentionDays` | `3` | Log retention in days; 0 = forever |
+
+### Install progress, cancellation and diagnostics (since 1.0.7)
+
+- While installing or applying, the progress bar shows the latest pnpm output line and elapsed time; `progress.line` in `/state` carries only the current line, never the whole stream.
+- "Cancel this cycle" calls `POST /api/dsh-aupdate/run/cancel`. Only `checking` and `installing` phases are cancellable; `applying` (hot reload) has no interruptible child process, so the button is hidden then.
+- Cancelling during the scan stops at the next batch boundary, marks the run `cancelled` with reason `runCancelledScan`, and never enters install.
+- Cancelling during install sends `taskkill /PID <pid> /T /F` on Windows (SIGTERM then SIGKILL elsewhere), then reads each package back from disk: packages already written are kept and recorded as installed (`cancelled`); a vanished old version is restored with a cancellation-immune command (`ignoreCancel`); unfinished packages are not recorded as failure suppression; hot apply is skipped and the run ends `cancelled` or `partial` with reason `runCancelled` stating how many were installed.
+- If hot apply still leaves entries inactive after its 800ms retry, the run is `partial`, reason `reloadInactive`, `lastRun.reloadInactive` lists them, and the result card shows a "Restart DSH needed" callout; a restart reloads the modules.
+- If pnpm reports build scripts awaiting approval (`allowBuilds`, `Ignored build scripts`, `onlyBuiltDependencies`), the failure detail is prefixed with the package names to approve; the plugin never edits your config on its own.
+- Release notes order: CHANGELOG.md, then GitHub Release tags, then the tag's commit titles (GitHub commits API, up to 20, `source: commits`).
 
 ## Retention
 
