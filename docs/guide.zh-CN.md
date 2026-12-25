@@ -368,3 +368,15 @@ Peer 作为第三个参数传入，`/state`、`/logs`、`/notes`、`/versions` �
 `~/.dsh/aupdate.log`，写完即刷，超过上限自动轮转。设置覆盖存于 `~/.dsh/aupdate-settings.json`。
 
 这个文件可以在设置页里直接看，见上一节。路径可用 `DSH_AUTO_UPDATE_LOG` 改。
+
+## 一键兼容修复（1.0.9）
+
+「版本管理」底部的修复卡片读取当前 profile 的宿主状态，仅针对原生 pluginManager 明确报告 incompatible-version 的已选 bundle。它展示宿主版本、来源、旧声明与修复后的范围；点击按钮只会处理标记为可自动修复的项目，不处理禁用或无关插件。
+
+- **本地 link:/file: 来源**：只在 engines.dsh（优先）或过时的 DSH peer 范围与当前宿主不匹配时改写声明。其他字段保持不变，原子替换保留缩进、换行及同行注释，硬链接的其他名称不随写入变化。不修改源码、用户配置、registry node_modules 或宿主安装文件。旧式 remote.<命名空间> 访问需要 API 迁移；卡片给出文件、行号、模式和命令，须手动或由上游修复。
+- **registry 来源**：从同一 registry 的可比较正式版中选不弃用、不兼容性受限的最高版本，必要时选较旧兼容版。借助现有安装通道换装并保留原包和 profile 文件备份；安装结果、版本或回读失败会恢复本次修复。无匹配、版本不可解析、非可管理 bundle 或 registry 无法读取时不猜测目标。
+- **验证与回滚**：原生回读要求目标 bundle 已启用、无错误，声明条目 fiber 为 active 且没有诊断，才显示「已验证激活」。这不等于业务功能验收。关闭就地生效或宿主要求重启时，只显示已写入并提示重启；未提供原生验证能力时，只报告请求了重载，显示等待验证。回滚只恢复满足哈希或版本校验的本项改动，拒绝覆盖你后来手动改过的文件。
+- **恢复位置与协作**：修复原件及 record.json/last.json 在数据目录的 aupdate-repairs 下。修复与安装、切版本和卸载共用忙状态及安装锁。自动修复不会授予 allow-version 风险豁免，也不会重复处理已经兼容的手工修复插件。
+- **接口和工具**：GET repair 返回计划、进度与最近结果；POST repair 启动后台任务；POST repair/rollback 按记录编号回滚。POST 请求仅接受至多 4 KiB 的 JSON 对象。plugin_updater 工具支持 action: repair。
+
+命令行示例（先核对 profile 名称和要装的兼容版本）：普通 profile 用 dsh plugin --profile <名称> add <包名@版本>。桌面 profile 的管理由桌面自带 CLI 处理；不要在另一个终端直接管理正在运行的应用，相关诊断会显示适用的入口。allow-version 是风险豁免，不是修复。

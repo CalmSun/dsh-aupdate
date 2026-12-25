@@ -378,6 +378,77 @@ window.__ModuleLoader__.load({
         aboutShareDone: '项目地址已复制',
         aboutShareFail: '复制失败，请手动复制项目地址',
         aboutProject: '项目地址',
+        repairTitle: '一键修复版本不兼容插件',
+        repairHint: '检查已装插件对当前 DSH 的兼容性；能安全改写的项可直接修复，其余项会说明原因并给出建议。',
+        repairHostLabel: '当前宿主 DSH 版本',
+        repairRefresh: '刷新计划',
+        repairRefreshing: '刷新中…',
+        repairRun: '一键修复兼容问题',
+        repairWorking: '正在修复…',
+        repairRollback: '回滚上次修复',
+        repairRollingBack: '正在回滚…',
+        repairRollbackConfirm: '确定回滚上次修复吗？这会恢复本次修复前的文件。',
+        repairRollbackYes: '确认回滚',
+        repairRollbackNo: '取消',
+        repairRollbackDone: '已回滚上次修复',
+        repairRollbackFail: '回滚失败',
+        repairStartFail: '启动修复失败',
+        repairLoadFailed: '读不到修复计划，请重试',
+        repairPlanMissing: '暂时读不到修复计划，请重试',
+        repairEmpty: '已兼容，无需修复',
+        repairEmptyHint: '当前已装插件没有需要处理的 DSH 兼容问题。',
+        repairSummaryTotal: '候选总数',
+        repairSummaryAuto: '可一键修复',
+        repairSummaryManual: '需手动/上游修复',
+        repairSummaryIncompatible: '不兼容',
+        repairInstalled: '已装版本',
+        repairAuto: '可一键修复',
+        repairManual: '需手动/上游修复',
+        repairLocalityLocal: '本地插件',
+        repairLocalityRegistry: 'registry',
+        repairLocalityOther: '其他来源',
+        repairBeforeRange: '修复前声明',
+        repairAfterRange: '修复后声明',
+        repairTargetVersion: '目标版本',
+        repairSpec: '修复规格',
+        repairLegacy: '旧版兼容写法',
+        repairAdvice: '建议',
+        repairNotes: '说明',
+        repairCommands: '参考命令',
+        repairCopy: '复制',
+        repairCopyOk: '已复制',
+        repairCopyFail: '复制失败，请手动复制',
+        repairProgressTitle: '正在修复兼容问题…',
+        repairProgressChecking: '修复已在后台启动，正在确认进度…',
+        repairProgressPhase: '阶段：{phase}',
+        repairProgressStep: '进度：{index}/{total}',
+        repairProgressCurrent: '当前：{current}',
+        repairProgressLine: '最新输出',
+        repairProgressStarted: '开始时间：{time}',
+        repairLastTitle: '上次修复结果',
+        repairStatusRepaired: '已修复并生效',
+        repairStatusRestart: '已修复但需重启',
+        repairStatusPartial: '部分修复',
+        repairStatusFailed: '失败',
+        repairStatusRolledBack: '已回滚',
+        repairStatusNoop: '无需修复',
+        repairRepairedNames: '已修复',
+        repairUnrepairedNames: '未修复',
+        repairOutcome: '结果',
+        repairItemRepaired: '已修复',
+        repairItemRepairedUnverified: '已修复，等待验证',
+        repairItemRestart: '已修复，重启后生效',
+        repairItemRolledBack: '已回滚',
+        repairItemFailed: '失败',
+        repairItemManual: '需手动/上游修复',
+        repairItemSkipped: '已跳过',
+        repairItemUnknown: '结果未知',
+        repairItemVerified: '已验证激活',
+        repairFallbackNotice: '最新修复计划尚未取到，以下仅为最近一次状态。',
+        repairSource: '来源',
+        repairCandidatesTitle: '待处理插件',
+        repairLoading: '正在读取修复计划…',
+        repairResultHost: '修复时宿主版本',
       },
       en: {
         title: 'Plugin auto-update',
@@ -694,6 +765,77 @@ window.__ModuleLoader__.load({
         aboutShareDone: 'Project link copied',
         aboutShareFail: 'Could not copy; please copy the link manually',
         aboutProject: 'Project URL',
+        repairTitle: 'Repair incompatible plugins',
+        repairHint: 'Checks installed plugins against the current DSH host. Safe rewrites can be repaired in one click; other items explain why and what to do.',
+        repairHostLabel: 'Current DSH host version',
+        repairRefresh: 'Refresh plan',
+        repairRefreshing: 'Refreshing…',
+        repairRun: 'Repair compatibility issues',
+        repairWorking: 'Repairing…',
+        repairRollback: 'Roll back last repair',
+        repairRollingBack: 'Rolling back…',
+        repairRollbackConfirm: 'Roll back the last repair? This restores the files from before that repair.',
+        repairRollbackYes: 'Confirm rollback',
+        repairRollbackNo: 'Cancel',
+        repairRollbackDone: 'Last repair rolled back',
+        repairRollbackFail: 'Rollback failed',
+        repairStartFail: 'Could not start the repair',
+        repairLoadFailed: 'Could not load the repair plan. Please retry.',
+        repairPlanMissing: 'The repair plan is not available yet. Please retry.',
+        repairEmpty: 'Compatible — no repair needed',
+        repairEmptyHint: 'No installed plugins currently have a DSH compatibility issue to handle.',
+        repairSummaryTotal: 'Candidates',
+        repairSummaryAuto: 'One-click repair',
+        repairSummaryManual: 'Manual/upstream fix',
+        repairSummaryIncompatible: 'Incompatible',
+        repairInstalled: 'Installed',
+        repairAuto: 'One-click repair available',
+        repairManual: 'Needs manual/upstream fix',
+        repairLocalityLocal: 'Local plugin',
+        repairLocalityRegistry: 'registry',
+        repairLocalityOther: 'Other source',
+        repairBeforeRange: 'Declared before',
+        repairAfterRange: 'Declared after',
+        repairTargetVersion: 'Target version',
+        repairSpec: 'Repair spec',
+        repairLegacy: 'Legacy compatibility code',
+        repairAdvice: 'Advice',
+        repairNotes: 'Notes',
+        repairCommands: 'Reference commands',
+        repairCopy: 'Copy',
+        repairCopyOk: 'Copied',
+        repairCopyFail: 'Copy failed — please copy manually',
+        repairProgressTitle: 'Repairing compatibility issues…',
+        repairProgressChecking: 'Repair started in the background; checking progress…',
+        repairProgressPhase: 'Phase: {phase}',
+        repairProgressStep: 'Progress: {index}/{total}',
+        repairProgressCurrent: 'Current: {current}',
+        repairProgressLine: 'Latest output',
+        repairProgressStarted: 'Started: {time}',
+        repairLastTitle: 'Last repair result',
+        repairStatusRepaired: 'Repaired and active',
+        repairStatusRestart: 'Repaired — restart required',
+        repairStatusPartial: 'Partially repaired',
+        repairStatusFailed: 'Failed',
+        repairStatusRolledBack: 'Rolled back',
+        repairStatusNoop: 'No repair needed',
+        repairRepairedNames: 'Repaired',
+        repairUnrepairedNames: 'Not repaired',
+        repairOutcome: 'Outcome',
+        repairItemRepaired: 'Repaired',
+        repairItemRepairedUnverified: 'Repaired; awaiting verification',
+        repairItemRestart: 'Repaired; takes effect after restart',
+        repairItemRolledBack: 'Rolled back',
+        repairItemFailed: 'Failed',
+        repairItemManual: 'Needs manual/upstream fix',
+        repairItemSkipped: 'Skipped',
+        repairItemUnknown: 'Unknown result',
+        repairItemVerified: 'Verified active',
+        repairFallbackNotice: 'The latest repair plan is not available yet; showing the last known status only.',
+        repairSource: 'Source',
+        repairCandidatesTitle: 'Plugins to handle',
+        repairLoading: 'Loading repair plan…',
+        repairResultHost: 'Host version at repair',
       },
     }
 
@@ -1244,6 +1386,87 @@ window.__ModuleLoader__.load({
   .dsh-au-progress.indeterminate .dsh-au-progressfill{width:60%}
   .dsh-au-btn:hover:not(:disabled),.dsh-au-stat:hover{transform:none}
 }
+/* ── 1.0.9：一键修复兼容问题 ─────────────────────────────────────────
+   修复卡片沿用纸面、描边与硬投影；状态色同时给出字面兜底，暗色主题也可读。 */
+.dsh-au-repair-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.dsh-au-repair-host{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;
+  border:1px solid var(--au-line-2,#14284b3d);background:var(--au-surface,#f6eedd);font-size:11.5px;color:var(--au-slate,#4f6282)}
+.dsh-au-repair-host-k{color:var(--au-caption,#717f99)}
+.dsh-au-repair-host-v{font-weight:700;color:var(--au-ink,#14284b);font-variant-numeric:tabular-nums}
+.dsh-au-repair-planmeta{display:flex;align-items:center;gap:6px 12px;flex-wrap:wrap;font-size:11.5px;color:var(--au-caption,#717f99)}
+.dsh-au-repair-planmeta>span{display:inline-flex;align-items:center;gap:5px}
+.dsh-au-repair-planmeta b{font-weight:700;color:var(--au-slate,#4f6282);font-variant-numeric:tabular-nums}
+.dsh-au-repair-list{display:flex;flex-direction:column;gap:8px}
+.dsh-au-repair-item{display:flex;flex-direction:column;gap:8px;padding:11px 12px;border-radius:12px;
+  border:1px solid var(--au-line,#14284b2e);background:var(--au-paper,#fff);box-shadow:0 1px 0 var(--au-line-2,#14284b3d);min-width:0}
+.dsh-au-repair-item.dsh-au-repair-manual{border-left:3px solid var(--au-warn,#e59a00);background:color-mix(in srgb,var(--au-warn,#e59a00) 6%,var(--au-paper,#fff))}
+.dsh-au-repair-itemhead{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.dsh-au-repair-name{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;min-width:0}
+.dsh-au-repair-name strong{font-size:13px;font-weight:700;color:var(--au-ink,#14284b);word-break:break-word}
+.dsh-au-repair-version{font-size:11.5px;color:var(--au-caption,#717f99);font-variant-numeric:tabular-nums}
+.dsh-au-repair-tags{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.dsh-au-repair-tags .dsh-au-repair-tag{display:inline-flex;align-items:center;padding:1px 8px;border-radius:999px;font-size:11px;font-weight:600;
+  border:1px solid var(--au-line-2,#14284b3d);background:var(--au-surface,#f6eedd);color:var(--au-slate,#4f6282);white-space:nowrap}
+.dsh-au-repair-tags .dsh-au-repair-tag.dsh-au-repair-auto{color:#0f6b4c;border-color:#19a97466;background:#19a97418}
+.dsh-au-repair-tags .dsh-au-repair-tag.dsh-au-repair-manual{color:#7a5200;border-color:#e59a0066;background:#e59a001c}
+.dsh-au-repair-body{display:flex;flex-direction:column;gap:5px;min-width:0}
+.dsh-au-repair-kv{display:flex;align-items:baseline;gap:8px;min-width:0;font-size:12px;line-height:1.55}
+.dsh-au-repair-k{flex:0 0 auto;color:var(--au-caption,#717f99);min-width:72px}
+.dsh-au-repair-v{flex:1 1 auto;min-width:0;color:var(--au-ink,#14284b);word-break:break-word;white-space:pre-wrap}
+.dsh-au-repair-reason{margin:2px 0 0;padding:8px 10px;border-radius:var(--au-radius-sm,6px);font-size:12px;line-height:1.55;
+  color:var(--au-ink,#14284b);background:var(--au-surface,#f6eedd);border:1px solid var(--au-line,#14284b2e);white-space:pre-wrap;word-break:break-word}
+.dsh-au-repair-advice{margin:0;font-size:12px;line-height:1.55;color:#7a5200;word-break:break-word}
+.dsh-au-repair-notes{margin:0;padding-left:16px;font-size:11.5px;line-height:1.6;color:var(--au-slate,#4f6282)}
+.dsh-au-repair-legacy{display:flex;flex-direction:column;gap:4px;padding:8px 10px;border-radius:var(--au-radius-sm,6px);
+  border:1px dashed var(--au-line-2,#14284b3d);background:var(--au-paper,#fff)}
+.dsh-au-repair-legacyrow{display:flex;flex-wrap:wrap;gap:4px 8px;align-items:baseline;font-size:11.5px;color:var(--au-slate,#4f6282)}
+.dsh-au-repair-code{padding:1px 5px;border-radius:4px;background:var(--au-hover,#2f6bff14);color:var(--au-ink,#14284b);
+  font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;word-break:break-word}
+.dsh-au-repair-cmd{display:flex;align-items:flex-start;gap:8px;padding:7px 9px;border-radius:var(--au-radius-sm,6px);
+  border:1px solid var(--au-line,#14284b2e);background:var(--au-surface,#f6eedd)}
+.dsh-au-repair-cmdtext{flex:1 1 auto;min-width:0;margin:0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  font-size:11.5px;line-height:1.6;color:var(--au-ink,#14284b);white-space:pre-wrap;word-break:break-word}
+.dsh-au-repair-copy{flex:0 0 auto;min-height:24px;padding:2px 9px;font-size:11.5px}
+.dsh-au-repair-progress{display:flex;flex-direction:column;gap:6px;padding:10px 12px;border-radius:var(--au-radius-md,10px);
+  border:1px solid #2f6bff55;background:color-mix(in srgb,var(--au-blue,#2f6bff) 8%,var(--au-paper,#fff))}
+.dsh-au-repair-progressmeta{display:flex;align-items:center;gap:6px 12px;flex-wrap:wrap;font-size:12px;color:var(--au-slate,#4f6282)}
+.dsh-au-repair-progressmeta strong{color:var(--au-ink,#14284b);font-weight:700}
+.dsh-au-repair-progressline{margin:0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;
+  line-height:1.55;color:var(--au-slate,#4f6282);white-space:pre-wrap;word-break:break-word}
+.dsh-au-repair-result{display:flex;flex-direction:column;gap:8px;padding:11px 12px;border-radius:12px;
+  border:1px solid var(--au-line-2,#14284b3d);background:var(--au-surface,#f6eedd)}
+.dsh-au-repair-result.dsh-au-repair-tone-repaired,.dsh-au-repair-result.dsh-au-repair-tone-noop{border-color:#19a97466;background:#19a97412}
+.dsh-au-repair-result.dsh-au-repair-tone-restart{border-color:#e59a0066;background:#e59a0018}
+.dsh-au-repair-result.dsh-au-repair-tone-partial{border-color:#e59a0066;background:#e59a0014}
+.dsh-au-repair-result.dsh-au-repair-tone-failed{border-color:#f0507a77;background:#f0507a14}
+.dsh-au-repair-result.dsh-au-repair-tone-rolled-back{border-color:#2f6bff55;background:#2f6bff0e}
+.dsh-au-repair-resulthead{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.dsh-au-repair-resulthead strong{font-size:13px;font-weight:700;color:var(--au-ink,#14284b)}
+.dsh-au-repair-resultmeta{display:flex;align-items:center;gap:6px 12px;flex-wrap:wrap;font-size:11.5px;color:var(--au-caption,#717f99)}
+.dsh-au-repair-items{display:flex;flex-direction:column;gap:6px}
+.dsh-au-repair-resultitem{display:flex;flex-direction:column;gap:3px;padding:8px 10px;border-radius:var(--au-radius-sm,6px);
+  border:1px solid var(--au-line,#14284b2e);background:var(--au-paper,#fff);font-size:12px;line-height:1.55;min-width:0}
+.dsh-au-repair-resultmain{display:flex;align-items:center;gap:6px 8px;flex-wrap:wrap}
+.dsh-au-repair-resultmain strong{font-weight:700;color:var(--au-ink,#14284b);word-break:break-word}
+.dsh-au-repair-resultmeta{min-width:0}
+.dsh-au-repair-resultitem .dsh-au-repair-detail{margin:0;color:var(--au-slate,#4f6282);font-size:11.5px;white-space:pre-wrap;word-break:break-word}
+.dsh-au-repair-empty{display:flex;flex-direction:column;gap:3px;padding:11px 12px;border-radius:12px;
+  border:1px solid #19a97466;background:#19a97412}
+.dsh-au-repair-empty strong{font-size:13px;font-weight:700;color:#0f6b4c}
+.dsh-au-repair-empty span{font-size:12px;color:var(--au-slate,#4f6282)}
+.dsh-au-repair-notice{margin:0;font-size:12px;line-height:1.55;color:var(--au-slate,#4f6282)}
+.dsh-au-repair-notice.dsh-au-repair-err{color:#b4234d}
+.dsh-au-repair-notice.dsh-au-repair-ok{color:#0f6b4c}
+.dsh-au-repair-confirm{display:flex;flex-direction:column;gap:8px;padding:10px 12px;border-radius:var(--au-radius-md,10px);
+  border:1px solid #f0507a66;background:#f0507a10}
+.dsh-au-repair-confirmtext{margin:0;font-size:12px;line-height:1.55;color:var(--au-ink,#14284b)}
+.dsh-au-repair-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+@media (prefers-color-scheme:dark){
+  .dsh-au-repair-tags .dsh-au-repair-tag.dsh-au-repair-auto,.dsh-au-repair-empty strong,.dsh-au-repair-notice.dsh-au-repair-ok{color:#66e0b3}
+  .dsh-au-repair-tags .dsh-au-repair-tag.dsh-au-repair-manual,.dsh-au-repair-advice{color:#ffd166}
+  .dsh-au-repair-notice.dsh-au-repair-err{color:#ff8aa8}
+}
+
 `
 
     /** 只注入一次：id 存在就跳过，重复挂载/热更新都不会叠出第二份样式表。 */
@@ -2962,6 +3185,615 @@ window.__ModuleLoader__.load({
       )
     }
 
+    const REPAIR_POLL_MS = 1500
+    const REPAIR_WATCH_GRACE_MS = 6000
+    // 动态结果类名：仓库静态样式检查需要明确类名选择器；所有颜色都有静态字面兜底。
+    const REPAIR_RESULT_CLASS = {
+      repaired: 'dsh-au-repair-tone-repaired', restart: 'dsh-au-repair-tone-restart', partial: 'dsh-au-repair-tone-partial',
+      failed: 'dsh-au-repair-tone-failed', 'rolled-back': 'dsh-au-repair-tone-rolled-back', noop: 'dsh-au-repair-tone-noop',
+    }
+    const REPAIR_RESULT_TONE = {
+      repaired: 'ok', restart: 'warn', partial: 'warn', failed: 'err',
+      'rolled-back': 'run', noop: 'ok',
+    }
+    const REPAIR_ITEM_TONE = {
+      repaired: 'ok', restart: 'warn', 'rolled-back': 'run', failed: 'err', manual: 'warn', skipped: 'warn',
+    }
+
+    function repairWhen(value) {
+      if (typeof value === 'number' && Number.isFinite(value)) {
+        try { return formatWhen(new Date(value).toISOString()) } catch { return '' }
+      }
+      return formatWhen(value)
+    }
+
+    function repairCount(value) {
+      const number = Number(value)
+      return Number.isFinite(number) ? number : 0
+    }
+
+    function repairLastSig(last) {
+      if (!last || typeof last !== 'object') return ''
+      const items = Array.isArray(last.items) ? last.items : []
+      return [
+        last.id ?? '', last.at ?? '', last.status ?? '', last.hostVersion ?? '',
+        last.rollbackAvailable === true ? '1' : '0',
+        Array.isArray(last.repaired) ? last.repaired.join(',') : '',
+        Array.isArray(last.unrepaired) ? last.unrepaired.join(',') : '',
+        items.map((item) => [item?.name ?? '', item?.outcome ?? '', item?.verified === true ? '1' : '0'].join(':')).join(','),
+      ].join('|')
+    }
+
+    function repairStatusLabel(status) {
+      switch (status) {
+        case 'repaired': return T.repairStatusRepaired
+        case 'restart': return T.repairStatusRestart
+        case 'partial': return T.repairStatusPartial
+        case 'failed': return T.repairStatusFailed
+        case 'rolled-back': return T.repairStatusRolledBack
+        case 'noop': return T.repairStatusNoop
+        default: return ''
+      }
+    }
+
+    function repairOutcomeLabel(outcome) {
+      switch (outcome) {
+        case 'repaired': return T.repairItemRepaired
+        case 'restart': return T.repairItemRestart
+        case 'rolled-back': return T.repairItemRolledBack
+        case 'failed': return T.repairItemFailed
+        case 'manual': return T.repairItemManual
+        case 'skipped': return T.repairItemSkipped
+        default: return T.repairItemUnknown
+      }
+    }
+
+    async function getRepair(fresh) {
+      const response = await fetch(endpoint('repair') + langQuery() + (fresh === true ? '&fresh=1' : ''), {
+        headers: { accept: 'application/json' },
+        cache: 'no-store',
+      })
+      if (!response.ok) throw new Error('repair ' + response.status)
+      return response.json()
+    }
+
+    async function startRepair() {
+      const response = await fetch(endpoint('repair') + langQuery(), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({}),
+      })
+      const payload = await response.json().catch(() => null)
+      if (!response.ok) {
+        return { started: false, reason: (payload && (payload.reason || payload.detail)) || ('repair ' + response.status) }
+      }
+      return payload && typeof payload === 'object' ? payload : { started: false, reason: '' }
+    }
+
+    async function rollbackRepair(id) {
+      const response = await fetch(endpoint('repair/rollback') + langQuery(), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({ id }),
+      })
+      const payload = await response.json().catch(() => null)
+      return {
+        ok: response.ok && payload?.ok === true,
+        reason: (payload && (payload.reason || payload.detail)) || '',
+        repair: payload && payload.repair && typeof payload.repair === 'object' ? payload.repair : null,
+      }
+    }
+
+    /**
+     * 一键修复兼容问题。
+     *
+     * 主数据只认 GET repair（/state 里的 repair 可能只是最近一次状态，未必带最新计划）。
+     * 轮询用 setTimeout 串行排下一次，组件卸载或 busy 结束就清理，不会叠出并发请求。
+     */
+    function RepairCard(props) {
+      useLang()
+      const state = props && props.state && typeof props.state === 'object' ? props.state : null
+      const onReload = props && typeof props.onReload === 'function' ? props.onReload : null
+      const onReloadRef = useRef(onReload)
+      onReloadRef.current = onReload
+      const [repair, setRepair] = useState(null)
+      const [loaded, setLoaded] = useState(false)
+      const [loading, setLoading] = useState(false)
+      const [error, setError] = useState('')
+      const [notice, setNotice] = useState(null)
+      const [starting, setStarting] = useState(false)
+      const [rollingBack, setRollingBack] = useState(false)
+      const [confirmRollback, setConfirmRollback] = useState(false)
+      const [copiedKey, setCopiedKey] = useState('')
+      const [copyFailKey, setCopyFailKey] = useState('')
+      const [watching, setWatching] = useState(false)
+      const [watchKick, setWatchKick] = useState(0)
+
+      const aliveRef = useRef(true)
+      const seqRef = useRef(0)
+      const prevActiveRef = useRef(null)
+      const prevLastSigRef = useRef('')
+      const startedIdRef = useRef('')
+      const startedAtRef = useRef(0)
+      const startedBaselineRef = useRef('')
+      const watchKickRef = useRef(false)
+
+      useEffect(() => {
+        aliveRef.current = true
+        return () => { aliveRef.current = false }
+      }, [])
+
+      const commitRepair = useCallback((next, notify) => {
+        if (!next || typeof next !== 'object') return false
+        const nextActive = next.busy === true && next.active && typeof next.active === 'object' ? next.active : null
+        const lastSig = repairLastSig(next.last)
+        // 与上一次提交的 last 签名比较：结果从空变为有值、或任一状态字段变化，都通知主 state 刷新。
+        const previousSig = prevLastSigRef.current
+        const activeEnded = prevActiveRef.current !== null && nextActive === null
+        const lastChanged = lastSig !== previousSig
+        prevActiveRef.current = nextActive
+        prevLastSigRef.current = lastSig
+        setRepair(next)
+        setLoaded(true)
+        if (notify !== false && (activeEnded || lastChanged)) {
+          const reload = onReloadRef.current
+          if (reload) {
+            try { void reload() } catch {}
+          }
+        }
+        return true
+      }, [])
+
+      const loadPlan = useCallback(async (fresh) => {
+        const seq = ++seqRef.current
+        setLoading(true)
+        try {
+          const next = await getRepair(fresh === true)
+          if (!aliveRef.current || seq !== seqRef.current) return
+          if (!next || typeof next !== 'object') throw new Error('invalid repair state')
+          setError('')
+          commitRepair(next, true)
+        } catch {
+          if (!aliveRef.current || seq !== seqRef.current) return
+          setError(T.repairLoadFailed)
+        } finally {
+          if (aliveRef.current && seq === seqRef.current) {
+            setLoading(false)
+            setLoaded(true)
+          }
+        }
+      }, [commitRepair])
+
+      const versionKey = state && state.version !== undefined && state.version !== null ? String(state.version) : ''
+      const langKey = LANG
+      const repairLangRef = useRef(langKey)
+      repairLangRef.current = langKey
+      useEffect(() => {
+        void loadPlan(false)
+      }, [versionKey, langKey, loadPlan])
+
+      const pollingActive = repair?.busy === true || watching
+      useEffect(() => {
+        if (!pollingActive) return undefined
+        let cancelled = false
+        let timer = null
+        const tick = async () => {
+          if (cancelled || !aliveRef.current) return
+          let next = null
+          let ok = false
+          try {
+            const value = await getRepair(false)
+            if (value && typeof value === 'object') { next = value; ok = true }
+          } catch {}
+          if (cancelled || !aliveRef.current || repairLangRef.current !== langKey) return
+          if (!ok) {
+            setError(T.repairLoadFailed)
+            setLoaded(true)
+            timer = setTimeout(() => { void tick() }, REPAIR_POLL_MS)
+            return
+          }
+          setError('')
+          commitRepair(next, true)
+          if (next.busy === true) {
+            timer = setTimeout(() => { void tick() }, REPAIR_POLL_MS)
+            return
+          }
+          const expected = startedIdRef.current
+          const lastId = next.last && typeof next.last.id === 'string' ? next.last.id : ''
+          const baselineChanged = expected === '' && repairLastSig(next.last) !== startedBaselineRef.current
+          const settled = expected !== ''
+            ? (lastId === expected || Date.now() - startedAtRef.current >= REPAIR_WATCH_GRACE_MS)
+            : (baselineChanged || startedAtRef.current === 0 || Date.now() - startedAtRef.current >= REPAIR_WATCH_GRACE_MS)
+          if (!settled) {
+            timer = setTimeout(() => { void tick() }, REPAIR_POLL_MS)
+            return
+          }
+          startedIdRef.current = ''
+          startedAtRef.current = 0
+          startedBaselineRef.current = ''
+          setWatching(false)
+          void loadPlan(true)
+        }
+        if (watchKickRef.current) {
+          watchKickRef.current = false
+          void tick()
+        } else {
+          timer = setTimeout(() => { void tick() }, REPAIR_POLL_MS)
+        }
+        return () => {
+          cancelled = true
+          if (timer !== null) clearTimeout(timer)
+        }
+      }, [pollingActive, watchKick, langKey, commitRepair, loadPlan])
+
+      const doRepair = async () => {
+        if (starting || rollingBack || repair?.busy === true || watching || state?.running === true || state?.switching === true) return
+        setStarting(true)
+        setNotice(null)
+        setConfirmRollback(false)
+        setCopiedKey('')
+        setCopyFailKey('')
+        startedIdRef.current = ''
+        startedAtRef.current = 0
+        startedBaselineRef.current = repairLastSig(repair?.last)
+        try {
+          const payload = await startRepair()
+          if (!aliveRef.current) return
+          if (payload && payload.started === true) {
+            startedIdRef.current = typeof payload.id === 'string' ? payload.id : ''
+            startedAtRef.current = Date.now()
+            watchKickRef.current = true
+            setWatching(true)
+            setWatchKick((n) => n + 1)
+            // 先把主 state 切到「后台正在修复」，再立即开始串行轮询。
+            const reload = onReloadRef.current
+            if (reload) {
+              try { void reload() } catch {}
+            }
+          } else {
+            startedAtRef.current = 0
+            startedBaselineRef.current = ''
+            setNotice({ tone: 'err', text: T.repairStartFail + (payload && payload.reason ? ' · ' + payload.reason : '') })
+          }
+        } catch {
+          if (aliveRef.current) {
+            startedAtRef.current = 0
+            startedBaselineRef.current = ''
+            setNotice({ tone: 'err', text: T.repairStartFail })
+          }
+        } finally {
+          if (aliveRef.current) setStarting(false)
+        }
+      }
+
+      const doRollback = async () => {
+        const last = repair && repair.last && typeof repair.last === 'object' ? repair.last : null
+        const id = last && typeof last.id === 'string' ? last.id : ''
+        if (id === '' || rollingBack || starting || repair?.busy === true || watching || state?.running === true || state?.switching === true) return
+        setRollingBack(true)
+        setNotice(null)
+        setConfirmRollback(false)
+        try {
+          const result = await rollbackRepair(id)
+          if (!aliveRef.current) return
+          if (result.repair) commitRepair(result.repair, false)
+          if (result.ok) {
+            setNotice({ tone: 'ok', text: T.repairRollbackDone })
+          } else {
+            setNotice({ tone: 'err', text: T.repairRollbackFail + (result.reason ? ' · ' + result.reason : '') })
+          }
+          const reload = onReloadRef.current
+          if (reload) {
+            try { await reload() } catch {}
+          }
+          if (result.ok) await loadPlan(true)
+          else if (!result.repair) await loadPlan(false)
+        } catch {
+          if (aliveRef.current) setNotice({ tone: 'err', text: T.repairRollbackFail })
+        } finally {
+          if (aliveRef.current) setRollingBack(false)
+        }
+      }
+
+      const copyCommand = async (text, key) => {
+        try {
+          if (typeof navigator === 'undefined' || !navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+            throw new Error('clipboard unavailable')
+          }
+          await navigator.clipboard.writeText(text)
+          if (!aliveRef.current) return
+          setCopiedKey(key)
+          setCopyFailKey('')
+        } catch {
+          if (!aliveRef.current) return
+          setCopiedKey('')
+          setCopyFailKey(key)
+        }
+      }
+
+      const plan = repair && repair.plan && typeof repair.plan === 'object' ? repair.plan : null
+      const summary = plan && plan.summary && typeof plan.summary === 'object' ? plan.summary : null
+      const candidates = plan && Array.isArray(plan.candidates) ? plan.candidates.filter((item) => item && typeof item === 'object') : []
+      const last = repair && repair.last && typeof repair.last === 'object' ? repair.last : null
+      const active = repair && repair.busy === true && repair.active && typeof repair.active === 'object' ? repair.active : null
+      const hasPlan = plan !== null && summary !== null
+      const autoCount = summary ? repairCount(summary.auto) : 0
+      const stateRunning = state?.running === true || state?.cancelRequested === true
+      const stateSwitching = state?.switching === true
+      const backendBusy = repair?.busy === true
+      const repairBusyNow = starting || backendBusy || watching
+      const requestBusy = repairBusyNow || rollingBack
+      const actionsLocked = requestBusy || stateRunning || stateSwitching
+      const hostVersion = (plan && typeof plan.hostVersion === 'string' && plan.hostVersion !== '' && plan.hostVersion)
+        || (state && typeof state.dshVersion === 'string' && state.dshVersion !== '' && state.dshVersion)
+        || (last && typeof last.hostVersion === 'string' && last.hostVersion !== '' && last.hostVersion)
+        || '—'
+      const canRun = hasPlan && autoCount > 0 && !actionsLocked && !loading
+      const canRollback = last !== null && last.rollbackAvailable === true && typeof last.id === 'string' && last.id !== '' && !actionsLocked && !loading
+      const showProgress = starting || backendBusy || watching
+      const showSkeleton = !loaded && repair === null && error === ''
+
+      const renderCandidate = (item, i) => {
+        const auto = item.auto === true
+        const locality = item.locality === 'local' ? T.repairLocalityLocal
+          : item.locality === 'registry' ? T.repairLocalityRegistry
+          : T.repairLocalityOther
+        const sourceText = typeof item.source === 'string' && item.source !== '' ? item.source : ''
+        const legacy = Array.isArray(item.legacy) ? item.legacy.filter((entry) => entry && typeof entry === 'object') : []
+        const commands = Array.isArray(item.commands) ? item.commands.filter((command) => typeof command === 'string' && command !== '') : []
+        const notes = Array.isArray(item.notes) ? item.notes.filter((note) => typeof note === 'string' && note !== '') : []
+        const reasonText = typeof item.reasonText === 'string' ? item.reasonText : ''
+        const detailText = typeof item.detailText === 'string' ? item.detailText : ''
+        const advice = typeof item.advice === 'string' ? item.advice : ''
+        const beforeRange = typeof item.beforeRange === 'string' ? item.beforeRange : ''
+        const afterRange = typeof item.afterRange === 'string' ? item.afterRange : ''
+        const targetVersion = typeof item.targetVersion === 'string' ? item.targetVersion : ''
+        const spec = typeof item.spec === 'string' ? item.spec : ''
+        const sourceChange = typeof item.sourceChange === 'string' ? item.sourceChange : ''
+        const specText = sourceChange !== '' ? sourceChange : spec
+        const rangeRow = (key, label, value) => h('div', { key, className: 'dsh-au-repair-kv' },
+          h('span', { className: 'dsh-au-repair-k' }, label),
+          h('span', { className: 'dsh-au-repair-v' }, value),
+        )
+        return h('div', { key: (item.name || 'candidate') + ':' + i, className: 'dsh-au-repair-item' + (auto ? '' : ' dsh-au-repair-manual') },
+          h('div', { className: 'dsh-au-repair-itemhead' },
+            h('div', { className: 'dsh-au-repair-name' },
+              h('strong', { title: typeof item.name === 'string' ? item.name : '' }, typeof item.name === 'string' && item.name !== '' ? item.name : '—'),
+              h('span', { className: 'dsh-au-repair-version' }, T.repairInstalled + ' ' + (item.version || '—')),
+            ),
+            h('div', { className: 'dsh-au-repair-tags' },
+              h('span', { className: 'dsh-au-repair-tag ' + (auto ? 'dsh-au-repair-auto' : 'dsh-au-repair-manual') }, auto ? T.repairAuto : T.repairManual),
+            ),
+          ),
+          h('div', { className: 'dsh-au-repair-body' },
+            rangeRow('source', T.repairSource, locality + (sourceText !== '' ? ' · ' + sourceText : '')),
+            specText !== '' ? rangeRow('spec', T.repairSpec, specText) : null,
+            beforeRange !== '' ? rangeRow('before', T.repairBeforeRange, beforeRange) : null,
+            afterRange !== '' ? rangeRow('after', T.repairAfterRange, afterRange) : null,
+            targetVersion !== '' ? rangeRow('target', T.repairTargetVersion, targetVersion) : null,
+            reasonText !== '' ? h('p', { key: 'reason', className: 'dsh-au-repair-reason' }, reasonText) : null,
+            detailText !== '' && detailText !== reasonText ? h('p', { key: 'detail', className: 'dsh-au-repair-reason' }, detailText) : null,
+            advice !== '' ? h('p', { key: 'advice', className: 'dsh-au-repair-advice' }, T.repairAdvice + ': ' + advice) : null,
+            legacy.length > 0 ? h('div', { key: 'legacy', className: 'dsh-au-repair-legacy' },
+              h('span', { className: S.hint }, T.repairLegacy),
+              legacy.map((entry, j) => h('div', { key: 'legacy:' + j, className: 'dsh-au-repair-legacyrow' },
+                h('span', { className: 'dsh-au-repair-code' }, String(entry.file ?? '?') + ':' + String(entry.line ?? '?')),
+                typeof entry.pattern === 'string' && entry.pattern !== '' ? h('span', { className: 'dsh-au-repair-code' }, entry.pattern) : null,
+              )),
+            ) : null,
+            commands.length > 0 ? h('div', { key: 'commands', className: 'dsh-au-repair-body' },
+              h('span', { className: S.hint }, T.repairCommands),
+              commands.map((command, j) => {
+                const copyKey = 'cmd:' + i + ':' + j
+                const copied = copiedKey === copyKey
+                const failed = copyFailKey === copyKey
+                return h('div', { key: 'cmd:' + j, className: 'dsh-au-repair-body' },
+                  h('div', { className: 'dsh-au-repair-cmd' },
+                    h('pre', { className: 'dsh-au-repair-cmdtext' }, command),
+                    h('button', {
+                      type: 'button',
+                      className: S.btn + ' dsh-au-repair-copy',
+                      onClick: () => void copyCommand(command, copyKey),
+                    }, copied ? T.repairCopyOk : T.repairCopy),
+                  ),
+                  failed ? h('span', { className: 'dsh-au-repair-notice dsh-au-repair-err', role: 'alert' }, T.repairCopyFail) : null,
+                )
+              }),
+            ) : null,
+            notes.length > 0 ? h('div', { key: 'notes' },
+              h('span', { className: S.hint }, T.repairNotes),
+              h('ul', { className: 'dsh-au-repair-notes' }, notes.map((note, j) => h('li', { key: 'note:' + j }, note))),
+            ) : null,
+          ),
+        )
+      }
+
+      const items = last && Array.isArray(last.items) ? last.items.filter((item) => item && typeof item === 'object') : []
+      const repairedNames = last && Array.isArray(last.repaired) ? last.repaired.filter((name) => typeof name === 'string' && name !== '') : []
+      const unrepairedNames = last && Array.isArray(last.unrepaired) ? last.unrepaired.filter((name) => typeof name === 'string' && name !== '') : []
+      const resultStatusText = last ? repairStatusLabel(last.status) : ''
+      // repaired 只有在逐项 verified===true 时才代表已验证激活；有未验证项时不得沿用「已生效」的顶部结论。
+      const awaitingTop = last !== null && last.status === 'repaired' && items.some((item) => item.outcome === 'repaired' && item.verified !== true)
+      const resultTone = awaitingTop ? 'warn' : (last ? (REPAIR_RESULT_TONE[last.status] || '') : '')
+      const backendStatusText = last && !awaitingTop && typeof last.statusText === 'string' ? last.statusText : ''
+
+      const renderResultItem = (item, i) => {
+        const outcome = typeof item.outcome === 'string' ? item.outcome : ''
+        const verifiedActive = outcome === 'repaired' && item.verified === true
+        const awaiting = outcome === 'repaired' && item.verified !== true
+        const tone = outcome === 'repaired' ? (verifiedActive ? 'ok' : 'warn') : (REPAIR_ITEM_TONE[outcome] || '')
+        const backendLabel = typeof item.outcomeText === 'string' && item.outcomeText !== '' ? item.outcomeText : repairOutcomeLabel(outcome)
+        // 后端 outcomeText 可能把「已请求热重载」写成已生效；未验证时界面只显示等待验证，避免把声明修正说成已激活。
+        const label = awaiting ? T.repairItemRepairedUnverified : backendLabel
+        const detail = typeof item.detail === 'string' ? item.detail : ''
+        const fromVersion = typeof item.fromVersion === 'string' ? item.fromVersion : ''
+        const toVersion = typeof item.toVersion === 'string' ? item.toVersion : ''
+        const versionText = fromVersion !== '' || toVersion !== '' ? (fromVersion || '?') + ' → ' + (toVersion || '?')
+          : (typeof item.version === 'string' ? item.version : '')
+        const beforeRange = typeof item.beforeRange === 'string' ? item.beforeRange : ''
+        const afterRange = typeof item.afterRange === 'string' ? item.afterRange : ''
+        return h('div', { key: (item.name || 'item') + ':' + i, className: 'dsh-au-repair-resultitem' },
+          h('div', { className: 'dsh-au-repair-resultmain' },
+            h('strong', { title: typeof item.name === 'string' ? item.name : '' }, typeof item.name === 'string' && item.name !== '' ? item.name : '—'),
+            versionText !== '' ? h('span', { className: 'dsh-au-repair-version' }, versionText) : null,
+            h('span', { className: 'dsh-au-badge' + (tone ? ' ' + tone : '') }, label),
+            verifiedActive ? h('span', { className: 'dsh-au-badge ok' }, T.repairItemVerified) : null,
+            awaiting ? h('span', { className: 'dsh-au-badge warn' }, T.repairItemRepairedUnverified) : null,
+          ),
+          outcome !== '' || beforeRange !== '' || afterRange !== '' ? h('div', { className: 'dsh-au-repair-resultmeta' },
+            outcome !== '' ? h('span', null, T.repairOutcome + ': ' + outcome) : null,
+            beforeRange !== '' || afterRange !== '' ? h('span', null, (beforeRange || '—') + ' → ' + (afterRange || '—')) : null,
+          ) : null,
+          detail !== '' ? h('p', { className: 'dsh-au-repair-detail' }, detail) : null,
+        )
+      }
+
+      const errorNode = error ? h('div', { className: 'dsh-au-repair-actions', role: 'alert' },
+        h('span', { className: 'dsh-au-repair-notice dsh-au-repair-err' }, error),
+        h('button', { type: 'button', className: S.btn, disabled: loading, onClick: () => void loadPlan(true) }, loading ? T.repairRefreshing : T.retry),
+      ) : null
+
+      const noticeNode = notice && notice.text ? h('div', {
+        className: 'dsh-au-repair-notice' + (notice.tone === 'err' ? ' dsh-au-repair-err' : notice.tone === 'ok' ? ' dsh-au-repair-ok' : ''),
+        role: 'status',
+      }, notice.text) : null
+
+      const planMeta = hasPlan ? h('div', { className: 'dsh-au-repair-planmeta' },
+        plan.at ? h('span', null, repairWhen(plan.at)) : null,
+        h('span', null, T.repairSummaryTotal + ' ', h('b', null, String(repairCount(summary.total)))),
+        h('span', null, T.repairSummaryAuto + ' ', h('b', null, String(repairCount(summary.auto)))),
+        h('span', null, T.repairSummaryManual + ' ', h('b', null, String(repairCount(summary.manual)))),
+        h('span', null, T.repairSummaryIncompatible + ' ', h('b', null, String(repairCount(summary.incompatible)))),
+      ) : null
+
+      const progressNode = showProgress ? h('div', { className: 'dsh-au-repair-progress', role: 'status', 'aria-live': 'polite' },
+        h('div', { className: 'dsh-au-repair-progressmeta' }, h('strong', null, T.repairProgressTitle)),
+        active ? (() => {
+          const total = Number(active.total)
+          const index = Number(active.index)
+          const hasTotal = Number.isFinite(total) && total > 0
+          const pct = hasTotal && Number.isFinite(index) ? Math.max(0, Math.min(100, Math.round(index / total * 100))) : 0
+          return h('div', { className: 'dsh-au-progressbox' },
+            h('div', {
+              className: 'dsh-au-progress' + (hasTotal ? '' : ' indeterminate'),
+              role: 'progressbar',
+              'aria-valuemin': 0,
+              'aria-valuemax': hasTotal ? total : undefined,
+              'aria-valuenow': hasTotal && Number.isFinite(index) ? index : undefined,
+            }, h('div', { className: 'dsh-au-progressfill', style: hasTotal ? { width: pct + '%' } : undefined })),
+            h('div', { className: 'dsh-au-repair-progressmeta' },
+              active.phase ? h('span', null, T.repairProgressPhase.replace('{phase}', String(active.phase))) : null,
+              hasTotal ? h('span', null, T.repairProgressStep.replace('{index}', String(Number.isFinite(index) ? index : 0)).replace('{total}', String(total))) : null,
+              active.current ? h('span', null, T.repairProgressCurrent.replace('{current}', String(active.current))) : null,
+              active.startedAt ? h('span', null, T.repairProgressStarted.replace('{time}', repairWhen(active.startedAt))) : null,
+            ),
+            active.line ? h('div', null,
+              h('span', { className: 'dsh-au-progresslinelabel' }, T.repairProgressLine),
+              h('p', { className: 'dsh-au-repair-progressline' }, String(active.line)),
+            ) : null,
+          )
+        })() : h('p', { className: 'dsh-au-repair-notice' }, T.repairProgressChecking),
+      ) : null
+
+      const candidateNodes = hasPlan && candidates.length > 0 ? h('div', { className: 'dsh-au-repair-list' }, candidates.map(renderCandidate)) : null
+      const emptyNode = hasPlan && candidates.length === 0 ? h('div', { className: 'dsh-au-repair-empty' },
+        h('strong', null, T.repairEmpty),
+        h('span', null, T.repairEmptyHint),
+      ) : null
+      const planMissingNode = !hasPlan && repair !== null ? h('div', { className: 'dsh-au-repair-actions' },
+        h('span', { className: 'dsh-au-repair-notice' }, T.repairPlanMissing),
+        h('button', { type: 'button', className: S.btn, disabled: loading, onClick: () => void loadPlan(true) }, loading ? T.repairRefreshing : T.retry),
+      ) : null
+
+      const actionsNode = hasPlan ? h('div', { className: 'dsh-au-repair-actions' },
+        h('button', {
+          type: 'button',
+          className: S.btnPrimary,
+          disabled: !canRun,
+          'aria-busy': repairBusyNow || rollingBack ? 'true' : undefined,
+          onClick: () => void doRepair(),
+        }, repairBusyNow || rollingBack ? T.repairWorking : T.repairRun),
+      ) : null
+
+      const rollbackNode = last && last.rollbackAvailable === true ? (
+        confirmRollback ? h('div', { className: 'dsh-au-repair-confirm', role: 'group', 'aria-label': T.repairRollbackConfirm },
+          h('p', { className: 'dsh-au-repair-confirmtext' }, T.repairRollbackConfirm),
+          h('div', { className: 'dsh-au-repair-actions' },
+            h('button', {
+              type: 'button',
+              className: S.btnDanger,
+              disabled: !canRollback,
+              onClick: () => void doRollback(),
+            }, rollingBack ? T.repairRollingBack : T.repairRollbackYes),
+            h('button', { type: 'button', className: S.btn, disabled: rollingBack, onClick: () => setConfirmRollback(false) }, T.repairRollbackNo),
+          ),
+        ) : h('div', { className: 'dsh-au-repair-actions' },
+          h('button', {
+            type: 'button',
+            className: S.btn,
+            disabled: !canRollback,
+            onClick: () => { setNotice(null); setConfirmRollback(true) },
+          }, rollingBack ? T.repairRollingBack : T.repairRollback),
+        )
+      ) : null
+
+      const lastNode = last ? h('div', {
+        className: 'dsh-au-repair-result' + (awaitingTop ? ' dsh-au-repair-tone-restart' : (last && REPAIR_RESULT_CLASS[last.status] ? ' ' + REPAIR_RESULT_CLASS[last.status] : '')),
+        role: 'status',
+      },
+        h('div', { className: 'dsh-au-repair-resulthead' },
+          h('strong', null, T.repairLastTitle),
+          h('span', { className: 'dsh-au-badge' + (resultTone ? ' ' + resultTone : '') }, (awaitingTop ? T.repairItemRepairedUnverified : resultStatusText) || backendStatusText || String(last.status ?? '')),
+        ),
+        h('div', { className: 'dsh-au-repair-resultmeta' },
+          last.at !== undefined && last.at !== null && repairWhen(last.at) !== '' ? h('span', null, repairWhen(last.at)) : null,
+          last.hostVersion ? h('span', null, T.repairResultHost + ' ' + last.hostVersion) : null,
+        ),
+        backendStatusText !== '' && backendStatusText !== resultStatusText ? h('p', { className: 'dsh-au-repair-notice' }, backendStatusText) : null,
+        repairedNames.length > 0 ? h('div', { className: 'dsh-au-repair-kv' },
+          h('span', { className: 'dsh-au-repair-k' }, T.repairRepairedNames),
+          h('span', { className: 'dsh-au-repair-v' }, repairedNames.join(', ')),
+        ) : null,
+        unrepairedNames.length > 0 ? h('div', { className: 'dsh-au-repair-kv' },
+          h('span', { className: 'dsh-au-repair-k' }, T.repairUnrepairedNames),
+          h('span', { className: 'dsh-au-repair-v' }, unrepairedNames.join(', ')),
+        ) : null,
+        items.length > 0 ? h('div', { className: 'dsh-au-repair-items' }, items.map(renderResultItem)) : null,
+        rollbackNode,
+      ) : null
+
+      return h('div', { className: S.card, 'aria-busy': requestBusy ? 'true' : undefined },
+        h('div', { className: 'dsh-au-repair-head' },
+          h('div', { className: S.labelBox },
+            h('h3', { className: S.h }, T.repairTitle),
+            h('p', { className: S.hint }, T.repairHint),
+          ),
+          h('div', { className: 'dsh-au-repair-tags' },
+            h('span', { className: 'dsh-au-repair-host' },
+              h('span', { className: 'dsh-au-repair-host-k' }, T.repairHostLabel),
+              h('span', { className: 'dsh-au-repair-host-v' }, hostVersion),
+            ),
+            h('button', {
+              type: 'button',
+              className: S.btn,
+              disabled: loading || actionsLocked,
+              onClick: () => void loadPlan(true),
+            }, loading ? T.repairRefreshing : T.repairRefresh),
+          ),
+        ),
+        showSkeleton ? h(Skeleton, { lines: 4 }) : null,
+        showSkeleton ? null : errorNode,
+        showSkeleton ? null : noticeNode,
+        showSkeleton ? null : planMeta,
+        showSkeleton ? null : progressNode,
+        showSkeleton ? null : actionsNode,
+        showSkeleton ? null : candidateNodes,
+        showSkeleton ? null : emptyNode,
+        showSkeleton ? null : planMissingNode,
+        showSkeleton ? null : lastNode,
+      )
+    }
+
     // 更新说明的显示上限：折叠时最多铺 7 段，每段最多 220 字。
     // 说明正文动辄几十行，全铺出来会把整个版本列表挤成一堵墙。
     const NOTES_MAX_BLOCKS = 7
@@ -3686,6 +4518,7 @@ window.__ModuleLoader__.load({
         loaded ? h(BackupCard, { state: state, onReload: reload }) : null,
         loaded ? h(VersionSnapshotCard, { state: state, onReload: reload }) : null,
         loaded ? h(HealthCard, { state: state, onIgnoreConflict: ignoreConflict, busy: busy !== '' }) : null,
+        h(RepairCard, { state: state, onReload: reload }),
         h(LogCard, null),
         h(AboutCard, { version: state?.version, dshVersion: state?.dshVersion }),
         // Star 条在最底下：它不参与操作，读完页面顺手露一下就够了。

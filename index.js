@@ -10,11 +10,12 @@
  *  - 有子任务在跑时不换代码（换了会把它们全部中止）。
  *  - 每个定时回调和启动项都包在 try 里：开机项抛错会让整个桌面壳退出。
  */
-import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { homedir } from 'node:os'
-import { basename, dirname, join } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { AsyncLocalStorage } from 'node:async_hooks'
+import { createHash } from 'node:crypto'
 
 export const name = 'dsh-aupdate'
 
@@ -53,6 +54,12 @@ const LOCK_STALE_MS = 30 * 60 * 1000
 // 所以只能依赖函数声明（readLastRun/readJson 都提升），不能依赖下面的 const。
 let lastRun = readLastRun()
 let running = null
+// 一键兼容修复的运行状态。和 running / switching 一样是进程内闸门；
+// 真正的跨进程互斥仍由 profile 锁（.aupdate-install.lock）负责。
+let repairing = null
+let lastRepair = null
+let repairStatusCache = { at: 0, profileDir: '', value: null }
+let repairSequence = 0
 // 「被让开」这条日志的节流状态：同一个原因短时间内只写一次。
 const GATE_LOG_INTERVAL_MS = 10 * 60 * 1000
 let lastGateStamp = ''
@@ -358,6 +365,13 @@ function makeLogTemplates(lang) {
     ready: (minutes, autoApply, hotReload) => (zh
       ? `已就绪：每 ${minutes} 分钟检查一次，自动安装=${onOff(autoApply)}，就地生效=${onOff(hotReload)}`
       : `Ready: every ${minutes} min, autoApply=${onOff(autoApply)}, hotReload=${onOff(hotReload)}`),
+    repairStart: (count) => (zh
+      ? `兼容修复：检查到 ${count} 个版本不兼容的已选插件`
+      : `Compatibility repair: ${count} selected plugin(s) rejected by the runtime`),
+    repairItem: (name, action, outcome, detail) => (zh
+      ? `修复 ${name}（${action}）→ ${outcome}${detail ? '：' + detail : ''}`
+      : `Repair ${name} (${action}) → ${outcome}${detail ? ': ' + detail : ''}`),
+    repairFailed: (detail) => (zh ? `兼容修复失败：${detail}` : `Compatibility repair failed: ${detail}`),
   }
 }
 
@@ -1909,7 +1923,7 @@ let switching = null
  * 之后才拒绝，切到装不上的版本会留下一个半装的样子。
  */
 async function switchVersion(ctxRef, pkgName, version) {
-  if (switching !== null || running !== null) return { ok: false, reason: { code: 'runBusy' } }
+  if (switching !== null || running !== null || repairing !== null) return { ok: false, reason: { code: 'runBusy' } }
   const settings = settingsOf(ctxRef.config)
   const profileDir = profileDirOf(ctxRef.ctx)
   const profileName = basename(profileDir)
@@ -3037,7 +3051,7 @@ function dataNameKeys(pkgName) {
 // dsh-aupdate 自己的落盘（备份、快照、导出、历史、日志）：它们不是「插件数据」，
 // 收进快照会让快照里再套一份旧快照，越拍越大。
 const SELF_ENTRIES = new Set([
-  'aupdate-backups', 'aupdate-exports', 'aupdate-snapshots', 'aupdate-version-snapshots',
+  'aupdate-backups', 'aupdate-exports', 'aupdate-snapshots', 'aupdate-version-snapshots', 'aupdate-repairs',
   'aupdate-settings.json', 'aupdate-history.json', 'aupdate-lastrun.json', 'aupdate-failures.json', 'aupdate.log',
 ])
 
@@ -4455,7 +4469,7 @@ async function hotApply(ctx, requiredBefore) {
   }
 }
 function beginningRun(mode, ctxRef, options = {}) {
-  if (running !== null) return null
+  if (running !== null || repairing !== null) return null
   cancelRequested = false
   if (mode === 'update') setProgress({ phase: 'checking', index: 0, total: 0, name: '', line: '', startedAt: Date.now() })
   const promise = runCycle(mode, ctxRef, options).finally(() => {
@@ -4983,6 +4997,1547 @@ async function rollbackOne(ctxRef, entryName) {
   return { ok: true, name: row.name, to: row.from, reload: reload.status }
 }
 
+/* ── 一键兼容修复 ──────────────────────────────────────────────────────
+ *
+ * 只处理「已选且被当前宿主判为版本不兼容」的 bundle：
+ *  - 本地 link:/file: 插件：只修声明（engines.dsh 或过旧的 DSH peer 范围），
+ *    不碰业务代码；检测到旧式 remote.<ns> 注入时归为需人工/上游迁移；
+ *    写入前备份，原子替换，热重载后必须由宿主原生 pluginManager/loader
+ *    回读确认目标条目真的 active，否则回滚。
+ *  - registry 插件：不原地改 node_modules；从 registry 选择一个非弃用、
+ *    正式版、对当前宿主兼容的已发布版本，用现有 dsh plugin add 通道换装，
+ *    备份旧包与 profile 清单，失败/验证不通过时离线恢复并回滚。
+ *  - 绝不自动授予 allow-version 风险豁免；那只是接受风险，不是修复。
+ *  - 与自动更新/切版本/卸载共用 profile 锁和进程内互斥，不与 HMR 事务嵌套。
+ */
+const REPAIR_TTL_MS = 15 * 1000
+
+function repairRoot() {
+  // 与按包备份根分离：即使用户把 backupRoot 指向别处，修复备份也不会被 listBackups 当成旧包备份。
+  return join(dataHome(), 'aupdate-repairs')
+}
+
+function repairRecordDir(id) {
+  return join(repairRoot(), id)
+}
+
+function repairLastPath() {
+  return join(repairRoot(), 'last.json')
+}
+
+function sha256Of(value) {
+  return createHash('sha256').update(value).digest('hex')
+}
+
+function sha256File(file) {
+  try {
+    return sha256Of(readFileSync(file))
+  } catch {
+    return null
+  }
+}
+
+function repairTreeDigest(root) {
+  const entries = []
+  const walk = (dir, rel) => {
+    for (const item of readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+      const abs = join(dir, item.name)
+      const r = rel ? rel + '/' + item.name : item.name
+      if (item.isDirectory()) walk(abs, r)
+      else if (item.isFile()) entries.push([r, sha256File(abs)])
+    }
+  }
+  try { walk(root, ''); return sha256Of(JSON.stringify(entries)) } catch { return null }
+}
+
+function sleepSync(ms) {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+  } catch {}
+}
+
+function renameWithRetry(from, to) {
+  let lastError = null
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    try {
+      renameSync(from, to)
+      return
+    } catch (error) {
+      lastError = error
+      if (!['EACCES', 'EBUSY', 'EPERM'].includes(error?.code)) throw error
+      sleepSync(20 * (attempt + 1))
+    }
+  }
+  throw lastError ?? new Error('rename failed')
+}
+
+/** 同目录临时文件写完后原子替换目标条目；不会原地写共享 inode/硬链接。 */
+function atomicReplaceFile(file, data, mode) {
+  const dir = dirname(file)
+  mkdirSync(dir, { recursive: true })
+  const temp = join(dir, '.' + basename(file) + '.aupdate-repair-' + process.pid + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8) + '.tmp')
+  try {
+    const options = { flag: 'wx' }
+    if (typeof mode === 'number' && mode > 0) options.mode = mode
+    writeFileSync(temp, data, options)
+    renameWithRetry(temp, file)
+  } catch (error) {
+    try { rmSync(temp, { force: true }) } catch {}
+    throw error
+  }
+}
+
+function atomicWriteJson(file, value) {
+  atomicReplaceFile(file, Buffer.from(JSON.stringify(value, null, 2) + '\n', 'utf8'))
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function repairLangOf(lang) {
+  return lang === 'en' ? 'en' : 'zh'
+}
+
+function repairProfileName(ctx, profileDir) {
+  const context = serviceOf(ctx, 'profileContext')
+  const fromContext = propOf(context, 'name')
+  if (typeof fromContext === 'string' && fromContext.trim() !== '') return fromContext.trim()
+  return basename(profileDir) || 'desktop'
+}
+
+function dshPluginCommand(profileName, ...args) {
+  return ['dsh', 'plugin', '--profile', profileName, ...args].join(' ')
+}
+
+function repairStrings(lang) {
+  const zh = repairLangOf(lang) !== 'en'
+  return {
+    busy: zh ? '已有兼容修复或更新任务在进行，请稍候' : 'A compatibility repair or update is already running; try again shortly',
+    planning: zh ? '正在生成修复计划' : 'Building the repair plan',
+    backingUp: zh ? '正在备份原始文件' : 'Backing up original files',
+    repairing: zh ? '正在修复' : 'Repairing',
+    installing: zh ? '正在换装兼容版本' : 'Installing a compatible version',
+    reloading: zh ? '正在让宿主重新加载' : 'Reloading through the host',
+    verifying: zh ? '正在回读运行时激活状态' : 'Verifying live activation',
+    rollingBack: zh ? '正在回滚' : 'Rolling back',
+    busyLock: zh ? '另一个进程正占用此 profile 的安装锁，请稍后再试' : 'Another process holds this profile install lock; try again later',
+    badId: zh ? '修复记录编号不合法' : 'Invalid repair record id',
+    noRecord: zh ? '找不到这次修复记录' : 'Repair record not found',
+    noRollback: zh ? '这次修复没有可回滚的内容' : 'This repair has nothing to roll back',
+    rolledBack: zh ? '已回滚上次修复并恢复原始文件' : 'The previous repair was rolled back and original files restored',
+    rollbackPartial: zh ? '部分内容未能回滚，请查看明细' : 'Some changes could not be rolled back; see details',
+    noAuto: zh ? '没有可自动修复的插件' : 'No plugin can be repaired automatically',
+    failed: zh ? '兼容修复失败' : 'Compatibility repair failed',
+    noop: zh ? '没有需要修复的版本不兼容插件' : 'No selected plugin is rejected for version incompatibility',
+  }
+}
+
+function repairOutcomeText(outcome, lang, verified = true) {
+  const zh = repairLangOf(lang) !== 'en'
+  switch (outcome) {
+    case 'repaired': return verified ? (zh ? '已修复并生效' : 'Repaired and active') : (zh ? '已修复，等待验证' : 'Repaired; activation not verified')
+    case 'restart': return zh ? '已修复，需重启 DSH 后生效' : 'Repaired; restart DSH to activate'
+    case 'rolled-back': return zh ? '未成功，已回滚' : 'Not applied; rolled back'
+    case 'failed': return zh ? '修复失败' : 'Repair failed'
+    case 'manual': return zh ? '需手动或上游修复' : 'Needs manual or upstream repair'
+    case 'skipped': return zh ? '已跳过' : 'Skipped'
+    default: return String(outcome ?? '')
+  }
+}
+
+function repairStatusText(status, lang, verified = true) {
+  const zh = repairLangOf(lang) !== 'en'
+  switch (status) {
+    case 'repaired': return verified ? (zh ? '修复完成，已验证生效' : 'Repair complete; activation verified') : (zh ? '修复已写入磁盘，激活尚未验证' : 'Repair saved; activation not verified')
+    case 'restart': return zh ? '修复已写入磁盘，需要重启 DSH 后生效' : 'Repair saved; restart DSH to activate'
+    case 'partial': return zh ? '部分完成：有项目需要重启、失败或仍需手动处理' : 'Partly complete: some items need a restart, failed, or still need manual work'
+    case 'rolled-back': return zh ? '未生效，已恢复原状' : 'Not applied; original state restored'
+    case 'failed': return zh ? '修复失败' : 'Repair failed'
+    case 'noop': return zh ? '无需修复' : 'Nothing to repair'
+    case 'locked': return zh ? '安装锁被占用，未修改' : 'Install lock busy; nothing changed'
+    case 'busy': return zh ? '已有任务在进行' : 'Another task is running'
+    default: return String(status ?? '')
+  }
+}
+
+function repairRequirementsText(manifest, nativeIssue) {
+  const need = manifest !== null && manifest !== undefined ? dshRequirementOf(manifest) : null
+  if (need !== null && typeof need.range === 'string' && need.range !== '') return need.range
+  const req = nativeIssue?.requirements
+  if (isPlainObject(req)) {
+    const parts = Object.entries(req).map(([key, value]) => key + '=' + String(value))
+    if (parts.length > 0) return parts.join('; ')
+  }
+  return ''
+}
+
+/**
+ * 计算把声明修正为当前宿主可用所需的最小改动；只返回计划，不写盘。
+ * 宿主闸门规则：engines.dsh 存在时独占；否则检查所有 @deepseek-ai/dsh(-*) peer。
+ */
+function planManifestRepair(manifest, host) {
+  if (!isPlainObject(manifest)) return { ok: false, code: 'invalidManifest' }
+  if (typeof host !== 'string' || parseVersion(host) === null) return { ok: false, code: 'hostUnknown' }
+  const currentHost = host.trim().replace(/^v/iu, '')
+  const need = dshRequirementOf(manifest)
+  if (need === null) return { ok: false, code: 'noRequirement' }
+  const verdict = dshRequirementOk(need, host)
+  if (verdict === true) return { ok: false, code: 'alreadyCompatible' }
+  if (verdict === null) return { ok: false, code: 'hostUnknown' }
+  const range = '^' + currentHost
+  const next = JSON.parse(JSON.stringify(manifest))
+  const changed = []
+  let beforeRange = ''
+  let reasonCode = ''
+  if (need.from === 'engines.dsh') {
+    if (!isPlainObject(manifest.engines) || typeof manifest.engines.dsh !== 'string') return { ok: false, code: 'invalidDeclaration' }
+    const oldRange = manifest.engines.dsh.trim()
+    if (oldRange === '' || semverParseRange(oldRange) === null) return { ok: false, code: 'invalidDeclaration' }
+    beforeRange = oldRange
+    next.engines = { ...manifest.engines, dsh: range }
+    changed.push('engines.dsh')
+    reasonCode = 'staleEngines'
+  } else {
+    const reqs = Array.isArray(need.requirements) ? need.requirements : []
+    if (reqs.length === 0 || !isPlainObject(manifest.peerDependencies)) return { ok: false, code: 'invalidDeclaration' }
+    const beforeParts = []
+    for (const req of reqs) {
+      if (req.workspace === true) continue
+      if (req.invalid === true) return { ok: false, code: 'invalidDeclaration' }
+      const key = typeof req.from === 'string' && req.from.startsWith('peer ') ? req.from.slice(5) : ''
+      if (key === '' || typeof manifest.peerDependencies[key] !== 'string') return { ok: false, code: 'invalidDeclaration' }
+      const oldRange = manifest.peerDependencies[key].trim()
+      if (oldRange === '' || semverParseRange(oldRange) === null) return { ok: false, code: 'invalidDeclaration' }
+      beforeParts.push(key + ': ' + oldRange)
+      if (!satisfiesRange(oldRange, host)) {
+        next.peerDependencies[key] = range
+        changed.push('peerDependencies.' + key)
+      }
+    }
+    if (changed.length === 0) return { ok: false, code: 'invalidDeclaration' }
+    beforeRange = beforeParts.join('; ')
+    reasonCode = 'stalePeers'
+  }
+  if (dshRequirementOk(dshRequirementOf(next), host) !== true) return { ok: false, code: 'unrepairableRange' }
+  return {
+    ok: true,
+    manifest: next,
+    changed,
+    range,
+    beforeRange,
+    afterRange: range,
+    reasonCode,
+  }
+}
+
+/** 扫描本地插件里旧式 remote.<namespace> 字符串；发现即归人工/上游迁移，不自动改代码。 */
+function scanLegacyRemote(rootDir) {
+  const hits = []
+  const skipDirs = new Set(['node_modules', '.git', '.hg', '.svn', 'tests', 'test', '__tests__', 'coverage', '.cache'])
+  const seen = new Set()
+  let visited = 0
+  let bytes = 0
+  const walk = (dir, depth) => {
+    if (depth > 8 || visited >= 2000 || bytes > 12 * 1024 * 1024) return
+    let entries
+    try { entries = readdirSync(dir, { withFileTypes: true }) } catch { return }
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+    for (const entry of entries) {
+      if (visited >= 2000 || bytes > 12 * 1024 * 1024) return
+      const full = join(dir, entry.name)
+      if (entry.isDirectory()) {
+        if (skipDirs.has(entry.name)) continue
+        walk(full, depth + 1)
+        continue
+      }
+      if (!entry.isFile()) continue
+      if (!/\.[cm]?[jt]sx?$/iu.test(entry.name) || /\.d\.[cm]?ts$/iu.test(entry.name)) continue
+      let info
+      try { info = statSync(full) } catch { continue }
+      if (info.size > 2 * 1024 * 1024) continue
+      visited += 1
+      bytes += info.size
+      let text
+      try { text = readFileSync(full, 'utf8') } catch { continue }
+      const lines = text.split(/\r?\n/u)
+      for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i]
+        if (!line.includes('remote.')) continue
+        const re = /(['"])(remote\.[A-Za-z_$][\w$]*)\1|\b(remote\.(?:pluginManager|pluginMarket|session|sessions|connection|tools|agents|webServer|slots|modelDirectories|models|connector|connectors|skill|skills|schedule|jobs|files|dialog|notification|workspace|terminal|preview|authentication|account|account|remote|fileUpload|resources|shortcuts|locale|commands|layout|theme|chat|settings|plugins))\b/g
+        let match
+        while ((match = re.exec(line)) !== null) {
+          const pattern = match[2] ?? match[3]
+          const file = relative(rootDir, full).replace(/\\/gu, '/')
+          const key = file + ':' + (i + 1) + ':' + pattern
+          if (seen.has(key)) continue
+          seen.add(key)
+          hits.push({ file, line: i + 1, pattern })
+          if (hits.length >= 20) return
+        }
+      }
+    }
+  }
+  try { walk(rootDir, 0) } catch {}
+  return hits
+}
+
+function resolveLocalDir(profileDir, spec) {
+  const raw = String(spec ?? '').replace(/^(?:link|file):/iu, '').trim()
+  if (raw === '') return null
+  const abs = isAbsolute(raw) ? raw : resolve(profileDir, raw)
+  try { return existsSync(abs) ? realpathSync(abs) : null } catch { return null }
+}
+
+
+function repairHostVersion(ctx, fallback = null) {
+  const context = serviceOf(ctx, 'profileContext')
+  const runtime = propOf(context, 'runtimeVersion')
+  if (typeof runtime === 'string' && parseVersion(runtime) !== null) return runtime.trim()
+  const detected = dshVersion()
+  if (detected !== null && parseVersion(detected) !== null) return detected
+  if (typeof fallback === 'string' && parseVersion(fallback) !== null) return fallback.trim()
+  return null
+}
+
+function repairPlanTexts(lang, code, params = {}) {
+  const zh = repairLangOf(lang) !== 'en'
+  switch (code) {
+    case 'staleEngines':
+      return {
+        reason: zh ? '仅声明范围过旧：engines.dsh 不包含当前宿主' : 'Declaration is stale: engines.dsh excludes the current host',
+        detail: zh
+          ? `engines.dsh 由 ${params.before} 修正为 ${params.after}；不改代码与用户配置。`
+          : `engines.dsh changes from ${params.before} to ${params.after}; code and user configuration are untouched.`,
+        advice: zh ? '点击一键修复后由宿主热重载并回读激活状态；未激活会自动回滚。' : 'One-click repair reloads through the host and verifies activation; it rolls back if the entry does not activate.',
+      }
+    case 'stalePeers':
+      return {
+        reason: zh ? '仅声明范围过旧：DSH peer 依赖不包含当前宿主' : 'Declaration is stale: DSH peer dependencies exclude the current host',
+        detail: zh
+          ? `修正过旧的 DSH peer 范围（${params.before} → ${params.after}）；其它 peer 与 engines 保持不变。`
+          : `Outdated DSH peer ranges are updated (${params.before} → ${params.after}); other peers and engines stay unchanged.`,
+        advice: zh ? '修复只调整宿主包 peer 范围，不修改业务代码。' : 'Only host-package peer ranges change; application code is untouched.',
+      }
+    case 'legacyRemote':
+      return { ...params.fallback,
+        reason: zh ? '代码仍使用旧式 remote.<namespace> 注入，需要迁移后才能安全启用' : 'Code still uses legacy remote.<namespace> injection and needs migration before it can be enabled safely',
+        detail: zh
+          ? `在 ${params.count} 处发现旧式命名空间引用（如 ${params.sample}）。仅放宽版本声明会掩盖运行时错误，因此不会自动改写。`
+          : `Found ${params.count} legacy namespace reference(s), e.g. ${params.sample}. Relaxing the version range would hide runtime errors, so code is not rewritten automatically.`,
+        advice: zh ? '请更新到作者已适配当前 DSH 的版本，或按 DSH 0.4 迁移为 remote:<namespace> 注入与对应作用域代理后重试。' : 'Install a release updated for this DSH, or migrate to remote:<namespace> injection and scoped proxies before retrying.',
+      }
+    case 'noRequirement':
+      return { ...params.fallback, reason: zh ? '读不到可修正的 DSH 版本声明' : 'No repairable DSH version declaration was found', detail: zh ? 'manifest 中既没有 engines.dsh，也没有 DSH peer 依赖。' : 'The manifest has neither engines.dsh nor DSH peer dependencies.', advice: zh ? '请联系插件作者补充正确的声明。' : 'Ask the plugin author to provide a valid declaration.' }
+    case 'invalidDeclaration':
+      return { ...params.fallback, reason: zh ? '版本声明为空、类型错误或不是有效 semver 范围' : 'The version declaration is empty, malformed, or not a valid semver range', detail: zh ? '自动修复不会猜测或覆盖无效声明。' : 'Automatic repair will not guess or overwrite an invalid declaration.', advice: zh ? '请修正 package.json 的 engines.dsh / DSH peer 范围后重试。' : 'Fix engines.dsh or the DSH peer ranges in package.json and retry.' }
+    case 'invalidManifest':
+      return { reason: zh ? '本地插件的 package.json 无法解析或缺少 name' : 'The local plugin package.json cannot be parsed or lacks a name', detail: '', advice: zh ? '请先修复本地包的 package.json。' : 'Repair the local package manifest first.' }
+    case 'hostUnknown':
+      return { reason: zh ? '读不到当前 DSH 运行时版本，无法判断兼容性' : 'The running DSH version is unavailable; compatibility cannot be judged', detail: '', advice: zh ? '请确认宿主运行时完整后重试。' : 'Verify the host runtime installation and retry.' }
+    case 'missingSource':
+      return { reason: zh ? '本地插件源目录不存在或 package.json 不可读' : 'The local plugin source directory is missing or its package.json is unreadable', detail: params.detail ? String(params.detail) : '', advice: zh ? '请恢复源目录，或用 dsh 重新安装该插件。' : 'Restore the source directory or reinstall the plugin with dsh.' }
+    case 'unsupportedSource':
+      return { reason: zh ? '该安装来源不支持自动修复' : 'This installation source is not supported for automatic repair', detail: params.detail ? String(params.detail) : '', advice: zh ? '请从插件页或上游更新。' : 'Update from the plugins page or upstream.' }
+    case 'alreadyCompatible':
+      return { ...params.fallback, reason: zh ? '磁盘上的声明已兼容当前宿主，但宿主仍报告不兼容' : 'The on-disk declaration already accepts this host, but the host still reports incompatibility', detail: zh ? '可能需要重启 DSH 或让宿主重新加载插件。' : 'DSH may need a restart or reload to pick up the current manifest.', advice: zh ? '重启 DSH 后查看插件是否恢复；若仍失败，请检查宿主诊断。' : 'Restart DSH and check the plugin; if it still fails, inspect the host diagnostics.' }
+    case 'registryUpdate':
+      return {
+        reason: zh ? `已发布兼容版本 ${params.target}（当前 ${params.current} 不兼容）` : `Published compatible version ${params.target} is available (installed ${params.current} is incompatible)`,
+        detail: zh ? `从 registry 换装 ${params.name}@${params.target}（${params.direction}）；当前版本要求 DSH ${params.before || '未声明'}，目标版本要求 DSH ${params.after || '未声明'}。` : `Reinstall ${params.name}@${params.target} from the registry (${params.direction}); installed requires DSH ${params.before || 'unspecified'}, target requires DSH ${params.after || 'unspecified'}.`,
+        advice: zh ? '不会原地修改 node_modules；换装前完整备份旧包与 profile 清单，失败自动恢复。' : 'node_modules is never patched in place; the old package and profile manifests are backed up first and restored on failure.',
+      }
+    case 'noCompatibleVersion':
+      return { ...params.fallback, reason: zh ? 'registry 上没有找到当前宿主可用的稳定兼容版本' : 'No stable published version compatible with this host was found', detail: params.latest ? (zh ? `registry 最新标签为 ${params.latest}；可能仍要求其它 DSH 版本，或全部版本已弃用/为预发布。` : `Registry latest is ${params.latest}; it may still require another DSH version, or all versions are deprecated/prerelease.`) : '', advice: zh ? '请联系插件作者发布适配当前 DSH 的版本，或升级 DSH 后重试。allow-version 只是接受风险，不是兼容修复。' : 'Ask the author for a release supporting this DSH, or upgrade DSH and retry. allow-version only accepts risk; it is not a compatibility fix.' }
+    case 'registryUnavailable':
+      return { ...params.fallback, reason: zh ? '无法查询 registry，不能确认是否有兼容版本' : 'The registry could not be queried, so a compatible version cannot be confirmed', detail: params.detail ? String(params.detail) : '', advice: zh ? '检查网络/安装源后重试，或手动执行 dsh plugin add 安装兼容版本。' : 'Check the network/registry and retry, or install a compatible version with dsh plugin add.' }
+    default:
+      return { reason: zh ? '需要人工检查' : 'Needs manual inspection', detail: params.detail ? String(params.detail) : '', advice: zh ? '请查看插件页诊断或联系作者。' : 'Check the plugin diagnostics or contact the author.' }
+  }
+}
+
+
+function repairManualCommand(profileName, name, host) {
+  const desktopCli = 'C:\\Users\\ch802\\AppData\\Local\\Programs\\DeepSeek Harness\\resources\\runtime\\cli\\bin\\dsh.cmd'
+  const base = profileName === 'desktop' ? [desktopCli, 'plugin', '--profile', 'desktop'] : ['dsh', 'plugin', '--profile', profileName]
+  return [...base, 'add', name + '@<兼容当前 DSH ' + String(host ?? '?') + ' 的版本>'].join(' ')
+}
+
+function repairManualCandidate(lang, code, params = {}) {
+  const texts = repairPlanTexts(lang, code, params)
+  const fallback = isPlainObject(params.fallback) ? params.fallback : {}
+  return { reasonCode: code, reasonText: texts.reason, detailText: texts.detail, advice: texts.advice, ...fallback, commands: Array.isArray(fallback.commands) ? fallback.commands : [], notes: Array.isArray(fallback.notes) ? fallback.notes : [] }
+}
+
+function repairPublicCandidate(candidate) {
+  const { manifestPath, dir, nativeIssue, hostVersion, changed, beforeManifestHash, ...rest } = candidate
+  return rest
+}
+
+function repairPlanEmpty(hostVersion, profile) {
+  return {
+    at: Date.now(),
+    hostVersion: hostVersion ?? null,
+    profile,
+    summary: { total: 0, auto: 0, manual: 0, incompatible: 0 },
+    candidates: [],
+  }
+}
+
+function repairSerializeManifest(originalText, next) {
+  const match = /\r?\n([ \t]+)"/u.exec(originalText)
+  const indent = match !== null ? match[1] : '  '
+  const eol = originalText.includes('\r\n') ? '\r\n' : '\n'
+  const trailing = /\r?\n$/u.test(originalText) ? eol : ''
+  const json = JSON.stringify(next, null, indent).replace(/\n/gu, eol)
+  return json + trailing
+}
+
+function repairLocalCandidate(lang, ctx, profileDir, profileName, name, spec, nativeBundle, settings) {
+  const version = String(nativeBundle?.version ?? installedVersion(profileDir, name, null) ?? '')
+  const source = String(nativeBundle?.source ?? spec ?? '')
+  const base = {
+    name,
+    version,
+    source,
+    spec: spec ?? source,
+    locality: 'local',
+    kind: 'manual',
+    auto: false,
+    action: 'none',
+    method: 'manual',
+    reasonCode: 'unsupportedSource',
+    reasonText: '',
+    detailText: '',
+    beforeRange: '',
+    afterRange: '',
+    targetVersion: '',
+    legacy: [],
+    commands: [],
+    notes: [],
+  }
+  const nativeIssue = Array.isArray(nativeBundle?.error?.incompatible) ? nativeBundle.error.incompatible.find((row) => row?.name === name) ?? nativeBundle.error.incompatible[0] : null
+  const host = repairHostVersion(ctx, nativeIssue?.runtimeVersion)
+  const localSpec = spec ?? (String(nativeBundle?.source ?? '').match(/^(?:link|file|workspace|portal):/iu) ? nativeBundle.source : null)
+  let dir = null
+  if (typeof localSpec === 'string' && /^(?:link|file):/iu.test(localSpec)) {
+    dir = resolveLocalDir(profileDir, localSpec)
+  } else if (typeof localSpec === 'string' && /^(?:workspace|portal):/iu.test(localSpec)) {
+    try { dir = realpathSync(join(profileDir, 'node_modules', ...name.split('/'))) } catch {}
+  } else if (String(nativeBundle?.source ?? '').startsWith('link:') || String(nativeBundle?.source ?? '').startsWith('file:')) {
+    dir = resolveLocalDir(profileDir, nativeBundle.source)
+  }
+  if (dir === null) {
+    const texts = repairManualCandidate(lang, 'missingSource', { detail: localSpec ? '' : '无法解析本地路径' })
+    return { ...base, ...texts, reasonCode: 'missingSource' }
+  }
+  let text = ''
+  let manifest = null
+  try {
+    text = readFileSync(join(dir, 'package.json'), 'utf8')
+    manifest = JSON.parse(text)
+  } catch (error) {
+    const texts = repairManualCandidate(lang, 'missingSource', { detail: oneLine(error?.message ?? error, 160) })
+    return { ...base, ...texts, reasonCode: 'missingSource', dir, manifestPath: join(dir, 'package.json') }
+  }
+  if (!isPlainObject(manifest) || manifest.name !== name) {
+    const texts = repairManualCandidate(lang, 'invalidManifest')
+    return { ...base, ...texts, reasonCode: 'invalidManifest', dir, manifestPath: join(dir, 'package.json') }
+  }
+  const beforeRange = repairRequirementsText(manifest, null)
+  const beforeManifestHash = sha256Of(readFileSync(join(dir, 'package.json')))
+  const legacy = scanLegacyRemote(dir)
+  if (legacy.length > 0) {
+    const sample = legacy[0].file + ':' + legacy[0].line + ' ' + legacy[0].pattern
+    const texts = repairManualCandidate(lang, 'legacyRemote', { count: legacy.length, sample, fallback: { commands: [repairManualCommand(profileName, name, host)], notes: [lang === 'en' ? 'Check the DSH 0.4 migration guide for this plugin or install an adapted release; allow-version only waives a risk check.' : '请核对 DSH 0.4 迁移说明或升级到已适配版本；allow-version 只是风险豁免，不是修复。'] } })
+    return { ...base, version: String(manifest.version ?? version), ...texts, reasonCode: 'legacyRemote', beforeRange, legacy, dir, manifestPath: join(dir, 'package.json') }
+  }
+  const plan = planManifestRepair(manifest, host)
+  if (plan.ok) {
+    const texts = repairPlanTexts(lang, plan.reasonCode, { before: plan.beforeRange, after: plan.afterRange })
+    return {
+      ...base,
+      version: String(manifest.version ?? version),
+      kind: 'manifest',
+      auto: true,
+      action: plan.reasonCode === 'staleEngines' ? 'updateEngines' : 'updatePeers',
+      method: 'manifest',
+      reasonCode: plan.reasonCode,
+      reasonText: texts.reason,
+      detailText: texts.detail,
+      advice: texts.advice,
+      beforeRange: plan.beforeRange,
+      afterRange: plan.afterRange,
+      changed: plan.changed,
+      notes: [lang === 'en' ? 'Verification checks the host bundle error and the live fiber phase; it does not exercise every business function.' : '验证会检查宿主 bundle 错误与实时 fiber 状态，不等同于逐项业务功能测试。'],
+      dir,
+      manifestPath: join(dir, 'package.json'),
+      beforeManifestHash,
+      hostVersion: host,
+    }
+  }
+  const code = plan.code === 'hostUnknown' ? 'hostUnknown' : plan.code === 'alreadyCompatible' ? 'alreadyCompatible' : plan.code === 'invalidDeclaration' ? 'invalidDeclaration' : plan.code === 'noRequirement' ? 'noRequirement' : 'invalidManifest'
+  const texts = repairManualCandidate(lang, code)
+  return { ...base, version: String(manifest.version ?? version), ...texts, reasonCode: code, beforeRange, dir, manifestPath: join(dir, 'package.json'), hostVersion: host }
+}
+
+async function repairRegistryCandidate(lang, ctx, profileDir, profileName, name, spec, nativeBundle, settings, fresh) {
+  const nativeIssue = Array.isArray(nativeBundle?.error?.incompatible) ? nativeBundle.error.incompatible.find((row) => row?.name === name) ?? nativeBundle.error.incompatible[0] : null
+  const host = repairHostVersion(ctx, nativeIssue?.runtimeVersion)
+  const installedManifest = readJson(join(profileDir, 'node_modules', ...name.split('/'), 'package.json'))
+  const version = String(nativeBundle?.version ?? installedManifest?.version ?? installedVersion(profileDir, name, null) ?? '')
+  const source = String(nativeBundle?.source ?? spec ?? name + '@' + version)
+  const base = {
+    name,
+    version,
+    source,
+    spec: spec ?? source,
+    locality: 'registry',
+    kind: 'manual',
+    auto: false,
+    action: 'none',
+    method: 'manual',
+    reasonCode: 'registryUnavailable',
+    reasonText: '',
+    detailText: '',
+    beforeRange: repairRequirementsText(installedManifest, nativeIssue),
+    afterRange: '',
+    targetVersion: '',
+    legacy: [],
+    commands: [],
+    notes: [],
+  }
+  if (host === null) {
+    const texts = repairManualCandidate(lang, 'hostUnknown', { fallback: { commands: [repairManualCommand(profileName, name, null)] } })
+    return { ...base, ...texts, reasonCode: 'hostUnknown' }
+  }
+  let listed
+  try {
+    listed = await publishedVersions(name, settings.registry, fresh === true)
+  } catch (error) {
+    const detail = oneLine(error?.message ?? error, 160)
+    const texts = repairManualCandidate(lang, 'registryUnavailable', { detail, fallback: { commands: [repairManualCommand(profileName, name, host)] } })
+    return { ...base, ...texts, reasonCode: 'registryUnavailable', detailText: texts.detail }
+  }
+  const rows = Array.isArray(listed?.versions) ? listed.versions : []
+  // 兼容规则与宿主一致：engines.dsh 存在时独占；否则所有 @deepseek-ai/dsh(-*) peer 都要满足。
+  // 单个 peer 无法满足时，换装其它版本通常也救不了，直接给诊断而不是挑一个仍被拒绝的版本。
+  const currentNeed = dshRequirementOf(installedManifest)
+  const currentIssue = currentNeed !== null && dshRequirementOk(currentNeed, host) === false
+    ? (currentNeed.requirements.find((req) => !req.workspace && !satisfiesRange(req.range, host)) ?? null)
+    : null
+  const unfixablePeers = currentIssue !== null && currentNeed !== null
+    && !Object.prototype.hasOwnProperty.call(installedManifest?.engines ?? {}, 'dsh')
+    && /^peer @deepseek-ai\/dsh/u.test(currentIssue.from)
+    && currentNeed.requirements.some((req) => /^peer @deepseek-ai\/dsh/u.test(req.from) && !satisfiesRange(req.range, host))
+  if (unfixablePeers === true) {
+    const texts = repairManualCandidate(lang, 'noCompatibleVersion', { latest: listed?.latest ?? '', fallback: { commands: [repairManualCommand(profileName, name, host)], notes: [lang === 'en' ? 'Several DSH peer ranges exclude the running host; a local link:/file: source can have only stale declarations corrected, while a registry release needs an upstream update.' : '多个 DSH peer 范围都不包含当前宿主：本地 link:/file: 插件仅可修过旧声明，registry 插件需等待上游发布适配版本。'] } })
+    return { ...base, ...texts, reasonCode: 'noCompatibleVersion', beforeRange: base.beforeRange }
+  }
+  let target = null
+  for (const row of rows) {
+    if (row?.deprecated === true) continue
+    if (row?.ok === false) continue
+    if (row?.ok !== true) {
+      if (typeof row?.need === 'string' && row.need !== '' && !satisfiesRange(row.need, host)) continue
+    }
+    if (row.version === version) continue
+    const parsed = parseVersion(row.version)
+    if (parsed === null || parsed.pre.length > 0) continue
+    if (badVersionOf(name, row.version) !== null) continue
+    if (!satisfiesRange(row.need, host) && row.need) continue
+    target = row
+    break
+  }
+  if (target === null) {
+    const texts = repairManualCandidate(lang, 'noCompatibleVersion', { latest: listed?.latest ?? '', fallback: { commands: [repairManualCommand(profileName, name, host)] } })
+    return { ...base, ...texts, reasonCode: 'noCompatibleVersion' }
+  }
+  const direction = (compareVersions(target.version, version) ?? 0) >= 0 ? (lang === 'en' ? 'upgrade' : '升级') : (lang === 'en' ? 'downgrade' : '降级')
+  const texts = repairPlanTexts(lang, 'registryUpdate', { name, target: target.version, current: version, direction, before: base.beforeRange, after: target.need || '' })
+  const localToRegistry = /^(?:link|file|workspace|portal):/iu.test(String(spec ?? '')) || /^(?:link|file|workspace|portal):/iu.test(String(nativeBundle?.source ?? ''))
+  const command = repairManualCommand(profileName, name, host).replace('@<兼容当前 DSH ' + String(host ?? '?') + ' 的版本>', '@' + target.version)
+  const realSpec = typeof spec === 'string' && spec !== '' ? spec : String(nativeBundle?.source ?? '')
+  return {
+    ...base,
+    version,
+    kind: 'registry',
+    auto: localToRegistry !== true,
+    action: localToRegistry === true ? 'manualRegistrySwitch' : 'switchVersion',
+    method: localToRegistry === true ? 'manual' : 'registry',
+    localToRegistry,
+    sourceChange: localToRegistry === true ? ('原来源 ' + realSpec + ' → registry ' + name + '@' + target.version) : '',
+    reasonCode: 'registryUpdate',
+    reasonText: texts.reason,
+    detailText: texts.detail,
+    advice: texts.advice,
+    afterRange: target.need || '',
+    targetVersion: target.version,
+    direction,
+    commands: [command],
+    notes: [localToRegistry === true ? (lang === 'en' ? 'The installed source is local; switching to a registry release changes the installation source. Apply the command manually after confirming the target.' : '当前安装来自本地源（' + realSpec + '）；换装 registry 版本会改变安装来源，请核对目标版本后手动执行。') : (lang === 'en' ? 'A downgrade may be required when only older releases accept this DSH. Rollback restores the exact previous package from the local repair backup.' : '若只有较旧版本声明兼容当前 DSH，可能需要降级。回滚会从本次修复备份原样恢复旧包。')],
+    hostVersion: host,
+  }
+}
+
+async function buildRepairPlan(ctx, profileDir, settings, lang, options = {}) {
+  const l = repairLangOf(lang)
+  const profileName = repairProfileName(ctx, profileDir)
+  const manifest = readJson(join(profileDir, 'package.json'))
+  const dependencies = isPlainObject(manifest?.dependencies) ? manifest.dependencies : {}
+  const selected = Array.isArray(manifest?.dsh?.profile?.bundles) ? manifest.dsh.profile.bundles : null
+  let nativeBundles = null
+  try {
+    const manager = serviceOf(ctx, 'pluginManager')
+    if (manager !== null && typeof manager.listBundles === 'function') {
+      const raw = await manager.listBundles()
+      const list = Array.isArray(raw) ? raw : (Array.isArray(raw?.entries) ? raw.entries : null)
+      if (list !== null) nativeBundles = list
+    }
+  } catch {}
+  const host = repairHostVersion(ctx)
+  const plan = repairPlanEmpty(host, profileName)
+  const rows = []
+  if (nativeBundles !== null) {
+    for (const bundle of nativeBundles) {
+      if (!isPlainObject(bundle) || typeof bundle.name !== 'string' || bundle.name === name) continue
+      if (bundle.availability !== 'profile') continue
+      if (bundle.enabled !== true) continue
+      if (bundle.error?.code !== 'incompatible-version') continue
+      rows.push({ name: bundle.name, spec: dependencies[bundle.name], nativeBundle: bundle })
+    }
+  } else {
+    for (const [pkgName, spec] of Object.entries(dependencies)) {
+      if (pkgName === name || typeof spec !== 'string') continue
+      if (selected !== null && !selected.includes(pkgName)) continue
+      const local = /^(?:link|file|workspace|portal):/iu.test(spec)
+      let localManifest = null
+      if (local) {
+        let dir = null
+        if (/^(?:link|file):/iu.test(spec)) dir = resolveLocalDir(profileDir, spec)
+        else { try { dir = realpathSync(join(profileDir, 'node_modules', ...pkgName.split('/'))) } catch {} }
+        if (dir !== null) localManifest = readJson(join(dir, 'package.json'))
+      } else {
+        localManifest = readJson(join(profileDir, 'node_modules', ...pkgName.split('/'), 'package.json'))
+      }
+      if (!isPlainObject(localManifest)) continue
+      const need = dshRequirementOf(localManifest)
+      if (need === null) continue
+      const runtime = repairHostVersion(ctx, localManifest?.engines?.dsh)
+      if (runtime === null) continue
+      if (dshRequirementOk(need, runtime) === false) {
+        rows.push({ name: pkgName, spec, nativeBundle: { name: pkgName, version: localManifest.version, source: local ? spec : pkgName + '@' + (localManifest.version ?? ''), enabled: true, availability: 'profile', error: { code: 'incompatible-version', incompatible: [{ name: pkgName, version: localManifest.version, runtimeVersion: runtime, requirements: { [need.from]: need.range } }] } } })
+      }
+    }
+  }
+  for (let index = 0; index < rows.length; index += 1) {
+    const row = rows[index]
+    const spec = typeof row.spec === 'string' ? row.spec : ''
+    const nativeSource = String(row.nativeBundle?.source ?? '')
+    const isLocal = /^(?:link|file|workspace|portal):/iu.test(spec) || /^(?:link|file|workspace|portal):/iu.test(nativeSource)
+    let candidate
+    if (isLocal) candidate = repairLocalCandidate(l, ctx, profileDir, profileName, row.name, spec || null, row.nativeBundle, settings)
+    else candidate = await repairRegistryCandidate(l, ctx, profileDir, profileName, row.name, spec || null, row.nativeBundle, settings, options.fresh === true)
+    if (candidate.auto === true) plan.summary.auto += 1
+    else plan.summary.manual += 1
+    rows[index] = candidate
+  }
+  plan.candidates = rows.filter((row) => isPlainObject(row) && typeof row.name === 'string').map(options.internal === true ? (row) => row : repairPublicCandidate)
+  plan.summary.total = plan.candidates.length
+  plan.summary.incompatible = plan.candidates.length
+  plan.hostVersion = host ?? plan.candidates.find((row) => row.hostVersion)?.hostVersion ?? null
+  plan.profile = profileName
+  plan.at = Date.now()
+  return plan
+}
+
+function readLastRepair() {
+  if (lastRepair === null) {
+    const raw = readJson(repairLastPath())
+    if (isPlainObject(raw)) lastRepair = raw
+  }
+  return lastRepair
+}
+
+function repairPublicLast(lang) {
+  const last = readLastRepair()
+  if (!isPlainObject(last)) return null
+  const items = Array.isArray(last.items) ? last.items.map((item) => ({ ...item, outcomeText: repairOutcomeText(item.outcome, lang, item.verified === true) })) : []
+  const awaiting = last.status === 'repaired' && items.some((item) => item.outcome === 'repaired' && item.verified !== true)
+  return {
+    ...last,
+    statusText: repairStatusText(last.status, lang, !awaiting),
+    items,
+    repaired: Array.isArray(last.repaired) ? last.repaired : [],
+    unrepaired: Array.isArray(last.unrepaired) ? last.unrepaired : [],
+    rollbackAvailable: last.rollbackAvailable === true,
+  }
+}
+
+function repairLiteSnapshot(lang) {
+  let last = null
+  try { last = repairPublicLast(lang) } catch {}
+  let active = null
+  if (repairing !== null) {
+    const { promise, ...rest } = repairing
+    active = { ...rest }
+  }
+  return { busy: repairing !== null, active, last }
+}
+
+async function getRepairState(ctxRef, lang, fresh = false) {
+  const l = repairLangOf(lang)
+  const profileDir = profileDirOf(ctxRef.ctx)
+  const settings = settingsOf(ctxRef.config)
+  const cached = repairStatusCache.value
+  const cacheValid = cached !== null && repairStatusCache.profileDir === profileDir && repairStatusCache.lang === l && Date.now() - repairStatusCache.at < REPAIR_TTL_MS
+  let plan = cached
+  if (!cacheValid || fresh === true) {
+    try {
+      plan = await buildRepairPlan(ctxRef.ctx, profileDir, settings, l, { fresh })
+    } catch (error) {
+      plan = repairPlanEmpty(dshVersion(), repairProfileName(ctxRef.ctx, profileDir))
+      plan.error = oneLine(error?.message ?? error, 200)
+    }
+    repairStatusCache = { at: Date.now(), profileDir, lang: l, value: plan }
+  }
+  return { ...repairLiteSnapshot(l), plan }
+}
+
+
+function repairDirEscaped(pkgName) {
+  return backupDirName(pkgName)
+}
+
+function repairFileInfo(file) {
+  try {
+    const info = lstatSync(file)
+    return { exists: true, isLink: info.isSymbolicLink(), mode: info.mode & 0o777, size: info.size }
+  } catch {
+    return { exists: false }
+  }
+}
+
+function backupProfileFiles(profileDir, dir) {
+  mkdirSync(dir, { recursive: true })
+  const rows = []
+  for (const file of SNAPSHOT_FILES) {
+    const src = join(profileDir, file)
+    let bytes = null
+    let mode = 0o644
+    try {
+      const info = statSync(src)
+      if (!info.isFile()) throw new Error('not a file')
+      bytes = readFileSync(src)
+      mode = info.mode & 0o777
+    } catch {}
+    if (bytes === null) {
+      rows.push({ file, existed: false, hash: null, mode: null })
+      continue
+    }
+    writeFileSync(join(dir, file), bytes)
+    rows.push({ file, existed: true, hash: sha256Of(bytes), mode })
+  }
+  return rows
+}
+
+function restoreProfileFiles(profileDir, backupDir, rows, options = {}) {
+  const restored = []
+  const after = isPlainObject(options.afterHashes) ? options.afterHashes : null
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (!SNAPSHOT_FILES.includes(row.file)) continue
+    const target = join(profileDir, row.file)
+    const currentHash = sha256File(target)
+    const originalHash = row.hash ?? null
+    if (options.strict === true && after !== null) {
+      const expectedAfter = after[row.file] ?? null
+      if (currentHash !== expectedAfter) return { restored, conflict: row.file }
+      if (originalHash === expectedAfter) continue
+    } else if (options.force !== true) continue
+    if (row.existed === true) {
+      const bytes = readFileSync(join(backupDir, row.file))
+      atomicReplaceFile(target, bytes, row.mode ?? 0o644)
+      restored.push(row.file)
+    } else if (options.force === true) {
+      if (currentHash !== null) {
+        try { rmSync(target, { force: true }) } catch {}
+        restored.push(row.file)
+      }
+    }
+  }
+  return { restored }
+}
+function repairClearCaches() {
+  try { versionCache.clear() } catch {}
+  try { invalidateScanCache() } catch {}
+  try { repairStatusCache = { at: 0, profileDir: '', value: null } } catch {}
+}
+
+async function verifyRepairActivation(ctx, pkgName) {
+  const manager = serviceOf(ctx, 'pluginManager')
+  if (manager === null || typeof manager.listBundles !== 'function') {
+    return { available: false, ok: false, detail: 'host pluginManager unavailable' }
+  }
+  let bundlesRaw
+  let pluginsRaw = null
+  try {
+    bundlesRaw = await manager.listBundles()
+    if (typeof manager.listPlugins === 'function') pluginsRaw = await manager.listPlugins()
+  } catch (error) {
+    return { available: true, ok: false, detail: 'listBundles/listPlugins failed: ' + oneLine(error?.message ?? error, 160) }
+  }
+  const bundles = Array.isArray(bundlesRaw) ? bundlesRaw : (Array.isArray(bundlesRaw?.entries) ? bundlesRaw.entries : [])
+  const bundle = bundles.find((row) => row?.name === pkgName)
+  if (bundle === undefined) return { available: true, ok: false, detail: 'bundle not listed by host after repair' }
+  if (bundle.error !== undefined && bundle.error !== null) return { available: true, ok: false, detail: 'host still reports error: ' + oneLine(JSON.stringify(bundle.error), 200) }
+  if (bundle.enabled !== true) return { available: true, ok: false, detail: 'bundle is not enabled in host state' }
+  if (bundle.installed === false) return { available: true, ok: false, detail: 'bundle is not installed' }
+  const rows = Array.isArray(bundle.rows) ? bundle.rows : []
+  if (rows.length === 0) return { available: true, ok: false, detail: 'bundle declares no live rows' }
+  if (pluginsRaw === null) return { available: false, ok: false, detail: 'host listPlugins unavailable' }
+  const plugins = Array.isArray(pluginsRaw) ? pluginsRaw : (Array.isArray(pluginsRaw?.entries) ? pluginsRaw.entries : [])
+  const fibers = []
+  for (const row of rows) {
+    let entry = null
+    if (typeof row.entryId === 'string' && row.entryId !== '') entry = plugins.find((item) => item?.entryId === row.entryId) ?? null
+    if (entry === null) entry = plugins.find((item) => item?.moduleName === row.moduleName) ?? null
+    if (entry === null) return { available: true, ok: false, detail: 'live fiber missing for ' + String(row.moduleName ?? row.rowId ?? 'row') }
+    if (entry.enabled === false) return { available: true, ok: false, detail: 'live entry disabled: ' + String(entry.entryId ?? entry.moduleName ?? '') }
+    if (entry.fiberPhase !== 'active') return { available: true, ok: false, detail: 'fiber not active (' + String(entry.fiberPhase ?? 'unknown') + ') for ' + String(entry.entryId ?? entry.moduleName ?? '') + (entry.diagnostic ? ': ' + oneLine(entry.diagnostic, 160) : '') }
+    if (typeof entry.diagnostic === 'string' && entry.diagnostic.trim() !== '') return { available: true, ok: false, detail: 'fiber diagnostic: ' + oneLine(entry.diagnostic, 160) }
+    fibers.push({ entryId: entry.entryId ?? '', moduleName: entry.moduleName ?? '', fiberPhase: entry.fiberPhase })
+  }
+  return { available: true, ok: true, detail: 'active', fibers }
+}
+
+function repairRecordFile(id) {
+  return join(repairRecordDir(id), 'record.json')
+}
+
+function readRepairRecord(id) {
+  if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,120}$/u.test(id)) return null
+  const raw = readJson(repairRecordFile(id))
+  return isPlainObject(raw) ? raw : null
+}
+
+function saveRepairRecord(record) {
+  mkdirSync(repairRecordDir(record.id), { recursive: true })
+  atomicWriteJson(repairRecordFile(record.id), record)
+}
+
+function publicLastOfRecord(record, lang) {
+  return repairPublicLast(lang)
+}
+
+function repairSaveLast(record, lang) {
+  const publicLast = {
+    id: record.id,
+    at: record.at,
+    status: record.status,
+    hostVersion: record.hostVersion ?? null,
+    items: Array.isArray(record.items) ? record.items.map((item) => ({
+      name: item.name,
+      version: item.version ?? '',
+      fromVersion: item.fromVersion ?? '',
+      toVersion: item.toVersion ?? '',
+      locality: item.locality ?? '',
+      method: item.method ?? '',
+      outcome: item.outcome ?? 'skipped',
+      detail: item.detail ?? '',
+      beforeRange: item.beforeRange ?? '',
+      afterRange: item.afterRange ?? '',
+      verified: item.verified === true,
+      rollbackAvailable: item.rollbackAvailable === true && item.rolledBack !== true,
+    })) : [],
+    repaired: Array.isArray(record.repaired) ? record.repaired : [],
+    unrepaired: Array.isArray(record.unrepaired) ? record.unrepaired : [],
+    rollbackAvailable: record.rollbackAvailable === true && record.rolledBack !== true,
+  }
+  lastRepair = publicLast
+  try { atomicWriteJson(repairLastPath(), publicLast) } catch (error) { writeLog('repairFailed', ['save last: ' + oneLine(error?.message ?? error, 160)]) }
+  return publicLast
+}
+
+function repairItemRollbackable(item) {
+  return item?.rollback !== undefined && item.rollback !== null && item.rolledBack !== true
+}
+
+function repairReloadReason(reload) {
+  if (reload === null || reload === undefined) return ''
+  if (typeof reload.reason === 'string') return reload.reason
+  if (isPlainObject(reload.reason)) {
+    if (reload.reason.code === 'reloadPending') return String(reload.reason.args?.[0] ?? 'module-comparison')
+    if (reload.reason.code === 'reloadInactive') return 'reloadInactive'
+    return String(reload.reason.code ?? '')
+  }
+  return ''
+}
+
+function repairReloadIsRestartOnly(reload) {
+  if (reload === null || reload === undefined) return false
+  if (reload.status === 'unavailable') return true
+  if (reload.status !== 'restart') return false
+  const code = isPlainObject(reload.reason) ? reload.reason.code : ''
+  if (code === 'reloadInactive') return false
+  const why = repairReloadReason(reload)
+  return ['no-hmr', 'package-moved', 'host-module', 'unmanaged-plugin', 'module-comparison', 'reloadPending'].includes(why) || reload.reason?.code === 'reloadPending'
+}
+
+function repairReloadDetail(reload) {
+  if (reload === null || reload === undefined) return ''
+  const why = repairReloadReason(reload)
+  if (isPlainObject(reload.reason) && reload.reason.code === 'reloadInactive') {
+    return oneLine(String(reload.reason.args?.join(' ') ?? reload.reason.code), 240)
+  }
+  return oneLine(why || String(reload.status ?? ''), 240)
+}
+
+
+/**
+ * file: 安装的插件在 source/package.json 与 profile/node_modules/<pkg>/package.json
+ * 通常是硬链接（同一 inode、nlink=2）。只替换源文件会让宿主继续读旧清单，
+ * 因此写前找出所有同 inode 的安装副本；回滚时也一并恢复。
+ * link: 安装的 node_modules/<pkg> 是 symlink，realpath 一致时不重复处理。
+ */
+function repairManifestTargets(profileDir, candidate, manifestPath, raw) {
+  const mainInfo = statSync(manifestPath)
+  const mainHash = sha256Of(raw)
+  const targets = [{ path: manifestPath, mode: mainInfo.mode & 0o777, hash: mainHash, backupFile: '' }]
+  if (candidate.locality !== 'local' || typeof candidate.name !== 'string' || candidate.name === '') return targets
+  let installed
+  try { installed = join(profileDir, 'node_modules', ...candidate.name.split('/'), 'package.json') } catch { return targets }
+  try {
+    const info = statSync(installed)
+    if (!info.isFile()) return targets
+    const bytes = readFileSync(installed)
+    const sameInode = info.ino === mainInfo.ino
+    const sameReal = realpathSync(installed) === realpathSync(manifestPath)
+    if (sameReal || (!sameInode && sha256Of(bytes) !== mainHash)) return targets
+    targets.push({ path: installed, mode: info.mode & 0o777, hash: sha256Of(bytes), backupFile: '' })
+  } catch {}
+  return targets
+}
+
+async function applyManifestRepair(ctxRef, profileDir, profileName, candidate, settings, lang, record, itemRec) {
+  const dir = candidate.dir ?? (candidate.manifestPath ? dirname(candidate.manifestPath) : null)
+  if (typeof dir !== 'string' || dir === '') return { outcome: 'failed', detail: 'local package directory unavailable' }
+  const manifestPath = join(dir, 'package.json')
+  let raw
+  let manifest
+  let info
+  try {
+    raw = readFileSync(manifestPath)
+    manifest = JSON.parse(raw.toString('utf8'))
+    info = statSync(manifestPath)
+  } catch (error) {
+    return { outcome: 'failed', detail: 'manifest unreadable: ' + oneLine(error?.message ?? error, 160) }
+  }
+  if (!isPlainObject(manifest) || manifest.name !== candidate.name) return { outcome: 'failed', detail: 'manifest name changed before repair' }
+  const host = repairHostVersion(ctxRef.ctx, candidate.hostVersion ?? null)
+  const legacy = scanLegacyRemote(dir)
+  if (legacy.length > 0) {
+    return { outcome: 'manual', detail: repairPlanTexts(lang, 'legacyRemote', { count: legacy.length, sample: legacy[0].file + ':' + legacy[0].line + ' ' + legacy[0].pattern }).reason }
+  }
+  const plan = planManifestRepair(manifest, host)
+  if (!plan.ok) {
+    if (plan.code === 'alreadyCompatible') return { outcome: 'skipped', detail: repairPlanTexts(lang, 'alreadyCompatible').reason }
+    return { outcome: 'manual', detail: repairPlanTexts(lang, plan.code === 'hostUnknown' ? 'hostUnknown' : plan.code === 'invalidDeclaration' ? 'invalidDeclaration' : plan.code === 'noRequirement' ? 'noRequirement' : 'invalidManifest').reason }
+  }
+  // 计划阶段到执行阶段的并发改动检测：所有目标都必须还是计划时的原始内容。
+  let targets
+  try { targets = repairManifestTargets(profileDir, candidate, manifestPath, raw) } catch (error) { return { outcome: 'failed', detail: 'manifest targets unavailable: ' + oneLine(error?.message ?? error, 160) } }
+  for (const target of targets) {
+    if (sha256File(target.path) !== target.hash) return { outcome: 'failed', detail: 'manifest changed since planning; refusing to overwrite' }
+  }
+  const recordDir = repairRecordDir(record.id)
+  const backupDir = join(recordDir, 'original', repairDirEscaped(candidate.name))
+  mkdirSync(backupDir, { recursive: true })
+  const nextText = repairSerializeManifest(raw.toString('utf8'), plan.manifest)
+  let parsedNext
+  try { parsedNext = JSON.parse(nextText) } catch (error) { return { outcome: 'failed', detail: 'repaired manifest serialization failed: ' + oneLine(error?.message ?? error, 160) } }
+  if (dshRequirementOk(dshRequirementOf(parsedNext), host) !== true) return { outcome: 'failed', detail: 'repaired manifest still not accepted by current host' }
+  const rollbackTargets = []
+  for (let idx = 0; idx < targets.length; idx += 1) {
+    const target = targets[idx]
+    const beforeBytes = readFileSync(target.path)
+    const backupFile = join(backupDir, idx === 0 ? 'package.json' : 'package.json.copy-' + String(idx) + '.json')
+    writeFileSync(backupFile, beforeBytes)
+    rollbackTargets.push({ path: target.path, backupFile, originalHash: sha256Of(beforeBytes), mode: target.mode, afterHash: null })
+  }
+  try {
+    for (const target of rollbackTargets) {
+      if (sha256File(target.path) !== target.originalHash) throw new Error('manifest changed before write: ' + target.path)
+      atomicReplaceFile(target.path, Buffer.from(nextText, 'utf8'), target.mode)
+      target.afterHash = sha256File(target.path)
+    }
+  } catch (error) {
+    // 多目标写入中途失败：把已替换的目标恢复，确保不留半修状态。
+    for (const target of rollbackTargets) {
+      if (target.afterHash !== null && sha256File(target.path) === target.afterHash) {
+        try { atomicReplaceFile(target.path, readFileSync(target.backupFile), target.mode) } catch {}
+      }
+    }
+    return { outcome: 'failed', detail: 'manifest write failed: ' + oneLine(error?.message ?? error, 180) }
+  }
+  const mainTarget = rollbackTargets[0]
+  itemRec.rollback = {
+    type: 'manifest',
+    name: candidate.name,
+    path: mainTarget.path,
+    backupFile: mainTarget.backupFile,
+    originalHash: mainTarget.originalHash,
+    afterHash: mainTarget.afterHash,
+    mode: mainTarget.mode,
+    targets: rollbackTargets,
+    beforeRange: candidate.beforeRange ?? '',
+    afterRange: plan.afterRange,
+  }
+  itemRec.fromVersion = String(manifest.version ?? candidate.version ?? '')
+  itemRec.toVersion = String(parsedNext.version ?? manifest.version ?? '')
+  itemRec.beforeRange = candidate.beforeRange ?? ''
+  itemRec.afterRange = plan.afterRange
+  itemRec.rollbackAvailable = true
+  saveRepairRecord(record)
+  repairClearCaches()
+  let reload = null
+  if (settings.hotReload) {
+    repairing = { ...repairing, phase: 'reloading', current: candidate.name }
+    reload = await hotApply(ctxRef.ctx, [])
+    writeLog('reloaded', [reload?.status ?? 'none', reload?.reason ?? ''])
+  }
+  if (settings.hotReload !== true) {
+    return { outcome: 'restart', verified: false, detail: '声明已修复并写入磁盘；热生效已关闭，重启 DSH 后生效' }
+  }
+  const verify = await verifyRepairActivation(ctxRef.ctx, candidate.name)
+  const reloadBad = reload !== null && (reload.status === 'failed' || reload.status === 'blocked' || (reload.status === 'restart' && !repairReloadIsRestartOnly(reload)))
+  if (reloadBad) {
+    const why = repairReloadDetail(reload) || 'hot reload rejected repaired package'
+    const back = await rollbackManifestItem(ctxRef, settings, itemRec, false)
+    return { outcome: back.ok ? 'rolled-back' : 'failed', verified: false, rollbackAvailable: !back.ok, detail: back.ok ? ('修复后宿主未激活，已回滚：' + why) : ('修复后宿主未激活且回滚失败：' + why + '；' + back.detail) }
+  }
+  if (reload !== null && repairReloadIsRestartOnly(reload)) {
+    return { outcome: 'restart', verified: false, detail: '声明已修复并写入磁盘，需要重启 DSH 生效（' + (repairReloadDetail(reload) || 'no-hmr') + '）' }
+  }
+  if (verify.available === true) {
+    if (verify.ok === true) {
+      itemRec.verified = true
+      return { outcome: 'repaired', verified: true, detail: '声明已修正并由宿主回读确认激活（' + plan.beforeRange + ' → ' + plan.afterRange + '）' }
+    }
+    const back = await rollbackManifestItem(ctxRef, settings, itemRec, false)
+    return { outcome: back.ok ? 'rolled-back' : 'failed', verified: false, rollbackAvailable: !back.ok, detail: back.ok ? ('宿主回读未激活，已回滚：' + verify.detail) : ('宿主回读未激活且回滚失败：' + verify.detail + '；' + back.detail) }
+  }
+  if (settings.hotReload && reload?.status === 'done') {
+    return { outcome: 'repaired', verified: false, detail: '声明已修正并请求热重载；宿主未提供原生插件管理器，无法回读激活状态，请确认插件功能' }
+  }
+  return { outcome: 'restart', verified: false, detail: '声明已修正并写入磁盘；未能确认热激活，请重启 DSH 后检查（' + (verify.detail || repairReloadDetail(reload) || 'hot reload unavailable') + '）' }
+}
+
+async function rollbackManifestItem(ctxRef, settings, itemRec, strict = true) {
+  const rb = itemRec?.rollback
+  if (!isPlainObject(rb) || rb.type !== 'manifest' || typeof rb.path !== 'string' || typeof rb.backupFile !== 'string') return { ok: false, detail: 'missing manifest backup' }
+  const list = Array.isArray(rb.targets) && rb.targets.length > 0
+    ? rb.targets
+    : [{ path: rb.path, backupFile: rb.backupFile, originalHash: rb.originalHash, afterHash: rb.afterHash, mode: rb.mode }]
+  if (strict) {
+    for (const target of list) {
+      if (sha256File(target.path) !== target.afterHash) return { ok: false, detail: 'manifest changed after repair; refusing to overwrite manual edits' }
+    }
+  }
+  const originals = []
+  for (const target of list) {
+    let original
+    try { original = readFileSync(target.backupFile) } catch (error) { return { ok: false, detail: 'backup unreadable: ' + oneLine(error?.message ?? error, 160) } }
+    if (sha256Of(original) !== target.originalHash) return { ok: false, detail: 'backup checksum mismatch' }
+    originals.push({ target, original })
+  }
+  try {
+    for (const { target, original } of originals) {
+      atomicReplaceFile(target.path, original, target.mode)
+      if (sha256File(target.path) !== target.originalHash) return { ok: false, detail: 'restored manifest checksum mismatch' }
+    }
+  } catch (error) {
+    return { ok: false, detail: 'restore write failed: ' + oneLine(error?.message ?? error, 160) }
+  }
+  itemRec.rolledBack = true
+  itemRec.rollbackAvailable = false
+  repairClearCaches()
+  let reload = null
+  if (settings.hotReload) {
+    try { reload = await hotApply(ctxRef.ctx, []) } catch {}
+  }
+  return { ok: true, reload: reload?.status ?? 'off' }
+}
+
+function repairReplaceDirectory(backupDir, targetDir) {
+  const tmp = targetDir + '.aupdate-restore-' + process.pid + '-' + Date.now()
+  const old = targetDir + '.aupdate-old-' + process.pid + '-' + Date.now()
+  mkdirSync(dirname(targetDir), { recursive: true })
+  cpSync(backupDir, tmp, { recursive: true })
+  let movedOld = false
+  try {
+    if (existsSync(targetDir)) {
+      try {
+        renameWithRetry(targetDir, old)
+        movedOld = true
+      } catch {
+        rmSync(targetDir, { recursive: true, force: true })
+      }
+    }
+    try {
+      renameWithRetry(tmp, targetDir)
+    } catch {
+      if (!existsSync(targetDir)) cpSync(tmp, targetDir, { recursive: true })
+      else throw new Error('target directory could not be replaced')
+      try { rmSync(tmp, { recursive: true, force: true }) } catch {}
+    }
+    if (movedOld) { try { rmSync(old, { recursive: true, force: true }) } catch {} }
+  } catch (error) {
+    try { rmSync(tmp, { recursive: true, force: true }) } catch {}
+    if (!existsSync(targetDir)) {
+      try { cpSync(backupDir, targetDir, { recursive: true }) } catch {}
+    }
+    throw error
+  }
+}
+
+async function restoreRegistryBackup(ctxRef, profileDir, settings, record, itemRec, options = {}) {
+  const strict = options.strict === true
+  const rb = itemRec?.rollback
+  if (!isPlainObject(rb) || rb.type !== 'registry') return { ok: false, detail: 'missing registry backup' }
+  const pkgName = rb.name
+  const targetDir = join(profileDir, 'node_modules', ...pkgName.split('/'))
+  if (strict) {
+    const currentVersion = installedVersion(profileDir, pkgName, null)
+    if (currentVersion !== rb.toVersion) return { ok: false, detail: 'installed version changed after repair (' + String(currentVersion ?? 'missing') + '); refusing to overwrite' }
+    if (typeof rb.afterPackageHash === 'string' && rb.afterPackageHash !== '' && repairTreeDigest(join(profileDir, 'node_modules', ...pkgName.split('/'))) !== rb.afterPackageHash) return { ok: false, detail: 'installed package files changed after repair; refusing to overwrite' }
+    const afterHashes = isPlainObject(rb.afterProfileHashes) ? rb.afterProfileHashes : {}
+    for (const file of SNAPSHOT_FILES) {
+      if (!Object.prototype.hasOwnProperty.call(afterHashes, file)) continue
+      const currentHash = sha256File(join(profileDir, file))
+      if ((currentHash ?? null) !== (afterHashes[file] ?? null)) return { ok: false, detail: 'profile file ' + file + ' changed after repair; refusing to overwrite' }
+    }
+  }
+  const recordDir = repairRecordDir(record.id)
+  const backupPkg = join(recordDir, 'original-package', repairDirEscaped(pkgName))
+  if (!existsSync(backupPkg)) return { ok: false, detail: 'registry package backup missing' }
+  try {
+    if (typeof rb.linkTarget === 'string' && rb.linkTarget !== '') {
+      try { rmSync(targetDir, { recursive: true, force: true }) } catch {}
+      mkdirSync(dirname(targetDir), { recursive: true })
+      try { symlinkSync(rb.linkTarget, targetDir, process.platform === 'win32' ? 'junction' : 'dir') } catch { cpSync(backupPkg, targetDir, { recursive: true }) }
+    } else {
+      repairReplaceDirectory(backupPkg, targetDir)
+    }
+    const profileBackup = join(recordDir, 'original-profile')
+    const rows = Array.isArray(rb.profileFiles) ? rb.profileFiles : []
+    const restoredFiles = restoreProfileFiles(profileDir, profileBackup, rows, strict ? { strict: true, afterHashes: rb.afterProfileHashes } : { force: true })
+    if (restoredFiles && restoredFiles.conflict) return { ok: false, detail: 'profile file ' + restoredFiles.conflict + ' changed after repair; refusing to overwrite' }
+    itemRec.rolledBack = true
+    itemRec.rollbackAvailable = false
+    repairClearCaches()
+    let reload = null
+    if (settings.hotReload) {
+      try { reload = await hotApply(ctxRef.ctx, []) } catch {}
+    }
+    return { ok: true, reload: reload?.status ?? 'off', restoredFiles }
+  } catch (error) {
+    return { ok: false, detail: 'registry restore failed: ' + oneLine(error?.message ?? error, 200) }
+  }
+}
+
+/** 仅对一个安装事务隔离无关依赖的 preflight；不绕过目标版本预检，异常时恢复原始 manifest。 */
+async function repairInstallWithIsolatedPreflight(runner, profileName, profileDir, name, targetVersion, settings, record) {
+  const manifestFile = join(profileDir, 'package.json')
+  const raw = readFileSync(manifestFile)
+  const info = statSync(manifestFile)
+  const manifest = JSON.parse(raw.toString('utf8'))
+  const deps = isPlainObject(manifest.dependencies) ? manifest.dependencies : {}
+  const originalSpec = typeof deps[name] === 'string' ? deps[name] : ''
+  const originals = { ...deps }
+  const keys = Object.keys(deps)
+  const temporary = {}
+  // 原生 preflight 读“已安装目录的 manifest”，所以仅把无关旧包范围切到其磁盘已装精确版本，避免其被再次拒绝；
+  const installedExact = (key) => { try { const v = readJson(join(profileDir, 'node_modules', ...key.split('/'), 'package.json')); return v && typeof v.version === 'string' && parseVersion(v.version) !== null ? v.version : '0.0.0' } catch { return '0.0.0' } };
+  for (const key of keys) temporary[key] = key === name ? (originalSpec || '0.0.0') : installedExact(key)
+  if (!Object.hasOwn(temporary, name)) temporary[name] = '0.0.0'
+  // 保留原始 key 顺序和未知字段；写入期间不碰依赖目录。保留真实目标包名和对它的原生版本检查。
+  if (Object.keys(temporary).some((key) => temporary[key] !== originals[key])) {
+    manifest.dependencies = temporary
+    atomicReplaceFile(manifestFile, Buffer.from(JSON.stringify(manifest, null, 2) + '\n'), info.mode & 0o777)
+  }
+  try {
+    return await installOne(runner, profileName, profileDir, name, targetVersion, settings.registry, settings)
+  } finally {
+    const current = readJson(manifestFile)
+    // 临时项精确版本与磁盘一致时 pnpm 不改它；若 pnpm 确实改了无关项或目标未安装，恢复其 manifest spec。
+    const stillTemporary = (key) => temporary[key] !== originals[key]
+    if (isPlainObject(current) && isPlainObject(current.dependencies)) {
+      for (const key of Object.keys(temporary)) {
+        if (!stillTemporary(key) || key === name) continue
+        if (current.dependencies[key] === temporary[key]) current.dependencies[key] = originals[key]
+      }
+      if (current.dependencies[name] === '0.0.0' && originalSpec !== '') current.dependencies[name] = originalSpec
+      else if (Object.hasOwn(current.dependencies, name) && !Object.hasOwn(originals, name) && current.dependencies[name] === '0.0.0') delete current.dependencies[name]
+      atomicReplaceFile(manifestFile, Buffer.from(JSON.stringify(current, null, 2) + '\n'), info.mode & 0o777)
+    } else {
+      atomicReplaceFile(manifestFile, raw, info.mode & 0o777)
+    }
+  }
+}
+
+
+async function applyRegistryRepair(ctxRef, profileDir, profileName, candidate, settings, lang, record, itemRec) {
+  const runner = cliRunner()
+  if (runner === null) return { outcome: 'failed', detail: repairLangOf(lang) === 'en' ? 'dsh CLI entry not found; cannot install' : '找不到 dsh 命令行入口，无法安装' }
+  const name = candidate.name
+  const targetVersion = candidate.targetVersion
+  if (typeof targetVersion !== 'string' || parseVersion(targetVersion) === null) return { outcome: 'failed', detail: 'target version unavailable' }
+  const profileManifestBefore = readJson(join(profileDir, 'package.json'))
+  const depsBefore = isPlainObject(profileManifestBefore?.dependencies) ? profileManifestBefore.dependencies : {}
+  if (typeof depsBefore[name] !== 'string' || /^(?:link|file|workspace|portal|git|https?):/iu.test(depsBefore[name]) || !(String(candidate.auto) === 'true' && candidate.method === 'registry')) return { outcome: 'manual', detail: '该来源不是由本工具通过 registry 安全换装的 profile 依赖，需手动处理' }
+  if (installedVersion(profileDir, name, null) !== String(candidate.version ?? '')) return { outcome: 'failed', detail: 'installed package changed since planning; refusing to replace' }
+  const targetDir = join(profileDir, 'node_modules', ...name.split('/'))
+  const recordDir = repairRecordDir(record.id)
+  const backupPkg = join(recordDir, 'original-package', repairDirEscaped(name))
+  const profileBackup = join(recordDir, 'original-profile')
+  let linkTarget = ''
+  try {
+    const info = lstatSync(targetDir)
+    if (info.isSymbolicLink()) linkTarget = readlinkSync(targetDir)
+    cpSync(targetDir, backupPkg, { recursive: true, verbatimSymlinks: false })
+  } catch (error) {
+    return { outcome: 'failed', detail: 'could not back up installed package: ' + oneLine(error?.message ?? error, 180) }
+  }
+  const profileFiles = backupProfileFiles(profileDir, profileBackup)
+  const currentVersion = installedVersion(profileDir, name, null)
+  itemRec.rollback = { type: 'registry', name, linkTarget, profileFiles, toVersion: targetVersion, fromVersion: currentVersion ?? candidate.version ?? '' }
+  itemRec.fromVersion = currentVersion ?? candidate.version ?? ''
+  itemRec.toVersion = targetVersion
+  itemRec.beforeRange = candidate.beforeRange ?? ''
+  itemRec.afterRange = candidate.afterRange ?? ''
+  itemRec.rollbackAvailable = true
+  saveRepairRecord(record)
+  repairing = { ...repairing, phase: 'installing', current: name }
+  let outcome
+  try {
+    // 原生 runProfilePnpm 会对 profile 中所有依赖（含未选中的旧插件）做 preflight，
+    // 本修复只改明确列出的目标；临时隔离其他依赖不参与本次 add，保留原始字节并最终恢复。
+    outcome = await repairInstallWithIsolatedPreflight(runner, profileName, profileDir, name, targetVersion, settings, record)
+  } catch (error) {
+    outcome = { ok: false, detail: oneLine(error?.message ?? error, 220) }
+  }
+  repairClearCaches()
+  if (outcome.ok !== true) {
+    const back = await restoreRegistryBackup(ctxRef, profileDir, settings, record, itemRec, { force: true })
+    return {
+      outcome: back.ok ? 'rolled-back' : 'failed',
+      verified: false,
+      rollbackAvailable: !back.ok,
+      detail: back.ok
+        ? (repairLangOf(lang) === 'en' ? 'Install failed; original package restored: ' : '安装失败，已恢复原包：') + oneLine(outcome.detail ?? 'install failed', 220)
+        : (repairLangOf(lang) === 'en' ? 'Install failed and restore failed: ' : '安装失败且恢复也失败：') + oneLine(outcome.detail ?? 'install failed', 160) + '；' + back.detail,
+    }
+  }
+  const onDiskManifest = readJson(join(profileDir, 'node_modules', ...name.split('/'), 'package.json'))
+  const onDiskVersion = installedVersion(profileDir, name, null)
+  const host = repairHostVersion(ctxRef.ctx, candidate.hostVersion ?? null)
+  const requirement = onDiskManifest ? dshRequirementOk(dshRequirementOf(onDiskManifest), host) : null
+  if (onDiskVersion !== targetVersion || requirement === false) {
+    const why = onDiskVersion !== targetVersion ? ('version on disk is ' + String(onDiskVersion ?? 'missing')) : 'installed manifest is still rejected by the current host'
+    const back = await restoreRegistryBackup(ctxRef, profileDir, settings, record, itemRec, { force: true })
+    return {
+      outcome: back.ok ? 'rolled-back' : 'failed',
+      verified: false,
+      rollbackAvailable: !back.ok,
+      detail: back.ok ? ('换装后校验失败，已恢复原包：' + why) : ('换装后校验失败且恢复失败：' + why + '；' + back.detail),
+    }
+  }
+  let reload = null
+  if (settings.hotReload) {
+    repairing = { ...repairing, phase: 'reloading', current: name }
+    reload = await hotApply(ctxRef.ctx, [])
+    writeLog('reloaded', [reload?.status ?? 'none', reload?.reason ?? ''])
+  }
+  const afterProfileHashes = Object.fromEntries(SNAPSHOT_FILES.map((file) => [file, sha256File(join(profileDir, file))]))
+  itemRec.rollback.afterProfileHashes = afterProfileHashes
+  itemRec.rollback.afterPackageHash = repairTreeDigest(join(profileDir, 'node_modules', ...name.split('/')))
+  saveRepairRecord(record)
+  if (settings.hotReload !== true) {
+    return { outcome: 'restart', verified: false, detail: '兼容版本 ' + targetVersion + ' 已写入磁盘；热生效已关闭，重启 DSH 后生效' }
+  }
+  const verify = await verifyRepairActivation(ctxRef.ctx, name)
+  const reloadBad = reload !== null && (reload.status === 'failed' || reload.status === 'blocked' || (reload.status === 'restart' && !repairReloadIsRestartOnly(reload)))
+  if (reloadBad) {
+    const why = repairReloadDetail(reload) || 'hot reload rejected installed version'
+    const back = await restoreRegistryBackup(ctxRef, profileDir, settings, record, itemRec, { force: true })
+    return {
+      outcome: back.ok ? 'rolled-back' : 'failed',
+      verified: false,
+      rollbackAvailable: !back.ok,
+      detail: back.ok ? ('换装后宿主未激活，已恢复原包：' + why) : ('换装后宿主未激活且恢复失败：' + why + '；' + back.detail),
+    }
+  }
+  if (reload !== null && repairReloadIsRestartOnly(reload)) {
+    saveRepairRecord(record)
+    return { outcome: 'restart', verified: false, detail: '兼容版本 ' + targetVersion + ' 已写入磁盘，需要重启 DSH 生效（' + (repairReloadDetail(reload) || 'no-hmr') + '）' }
+  }
+  if (verify.available === true) {
+    if (verify.ok === true) {
+      itemRec.verified = true
+      saveRepairRecord(record)
+      return { outcome: 'repaired', verified: true, detail: '已换装兼容版本 ' + targetVersion + ' 并由宿主回读确认激活' }
+    }
+    const back = await restoreRegistryBackup(ctxRef, profileDir, settings, record, itemRec, { force: true })
+    return {
+      outcome: back.ok ? 'rolled-back' : 'failed',
+      verified: false,
+      rollbackAvailable: !back.ok,
+      detail: back.ok ? ('宿主回读未激活，已恢复原包：' + verify.detail) : ('宿主回读未激活且恢复失败：' + verify.detail + '；' + back.detail),
+    }
+  }
+  if (settings.hotReload && reload?.status === 'done') {
+    saveRepairRecord(record)
+    return { outcome: 'repaired', verified: false, detail: '已换装兼容版本 ' + targetVersion + ' 并请求热重载；宿主未提供原生插件管理器，无法回读激活状态，请确认插件功能' }
+  }
+  return { outcome: 'restart', verified: false, detail: '兼容版本 ' + targetVersion + ' 已写入磁盘；未能确认热激活，请重启 DSH 后检查（' + (verify.detail || repairReloadDetail(reload) || 'hot reload unavailable') + '）' }
+}
+
+async function repairAll(ctxRef, options = {}) {
+  if (repairing !== null || running !== null || switching !== null) {
+    return { ok: false, status: 'busy', id: '', at: new Date().toISOString(), hostVersion: null, items: [], repaired: [], unrepaired: [], manual: [], detail: repairStrings(settingsOf(ctxRef.config).lang).busy }
+  }
+  const settings = settingsOf(ctxRef.config)
+  const lang = repairLangOf(options.lang ?? settings.lang)
+  const profileDir = profileDirOf(ctxRef.ctx)
+  const profileName = repairProfileName(ctxRef.ctx, profileDir)
+  repairSequence += 1
+  const id = typeof options.id === 'string' && /^[A-Za-z0-9_-]{1,120}$/u.test(options.id) ? options.id : 'repair-' + Date.now() + '-' + repairSequence
+  const startedAt = Date.now()
+  repairing = { id, phase: 'planning', index: 0, total: 0, current: '', line: repairStrings(lang).planning, startedAt }
+  const lock = takeProfileLock(profileDir, new Date())
+  if (!lock.ok) {
+    repairing = null
+    return { ok: false, status: 'locked', id, at: new Date().toISOString(), hostVersion: null, items: [], repaired: [], unrepaired: [], manual: [], detail: repairStrings(lang).busyLock }
+  }
+  let record = null
+  try {
+    let plan
+    try {
+      plan = await buildRepairPlan(ctxRef.ctx, profileDir, settings, lang, { fresh: options.fresh === true, internal: true })
+    } catch (error) {
+      return { ok: false, status: 'failed', id, at: new Date().toISOString(), hostVersion: repairHostVersion(ctxRef.ctx), items: [], repaired: [], unrepaired: [], manual: [], detail: repairStrings(lang).failed + ': ' + oneLine(error?.message ?? error, 180) }
+    }
+    const candidates = Array.isArray(plan.candidates) ? plan.candidates : []
+    const auto = candidates.filter((item) => item.auto === true && (item.method === 'manifest' || item.method === 'registry'))
+    const manual = candidates.filter((item) => item.auto !== true)
+    const hostVersion = plan.hostVersion ?? repairHostVersion(ctxRef.ctx)
+    record = {
+      id,
+      at: new Date().toISOString(),
+      profileDir,
+      profileName,
+      hostVersion,
+      status: 'failed',
+      items: [],
+      manual: manual.map((item) => ({ name: item.name, version: item.version, locality: item.locality, method: item.method, outcome: 'manual', detail: item.reasonText + (item.advice ? ' ' + item.advice : ''), rollbackAvailable: false, verified: false })),
+      rolledBack: false,
+    }
+    const reportItems = []
+    const manualItems = manual.map((item) => ({ name: item.name, version: item.version, locality: item.locality, method: item.method, outcome: 'manual', detail: item.reasonText + (item.advice ? ' ' + item.advice : ''), rollbackAvailable: false, verified: false }))
+    if (auto.length === 0) {
+      const manualOnly = manual.length > 0
+      record.status = manualOnly ? 'failed' : 'noop'
+      record.repaired = []
+      record.unrepaired = manual.map((item) => item.name)
+      record.rollbackAvailable = false
+      record.items = manualItems
+      record.rollbackAvailable = false
+      const pub = repairSaveLast(record, lang)
+      return {
+        ok: !manualOnly,
+        status: record.status,
+        id,
+        at: record.at,
+        hostVersion,
+        items: manualItems,
+        repaired: [],
+        unrepaired: record.unrepaired,
+        manual: manual.map((item) => item.name),
+        detail: manualOnly ? repairStrings(lang).noAuto : repairStrings(lang).noop,
+        reason: manualOnly ? repairStrings(lang).noAuto : repairStrings(lang).noop,
+      }
+    }
+    repairing = { ...repairing, phase: 'repairing', total: auto.length, index: 0 }
+    writeLog('repairStart', [auto.length])
+    const repaired = []
+    const unrepaired = []
+    for (let i = 0; i < auto.length; i += 1) {
+      const candidate = auto[i]
+      repairing = { ...repairing, phase: 'repairing', index: i + 1, current: candidate.name, line: repairStrings(lang).repairing + ' ' + candidate.name }
+      const itemRec = {
+        name: candidate.name,
+        version: candidate.version ?? '',
+        locality: candidate.locality ?? '',
+        method: candidate.method ?? '',
+        outcome: 'failed',
+        detail: '',
+        beforeRange: candidate.beforeRange ?? '',
+        afterRange: candidate.afterRange ?? '',
+        verified: false,
+        rollbackAvailable: false,
+        rolledBack: false,
+      }
+      let result
+      try {
+        if (candidate.method === 'manifest') result = await applyManifestRepair(ctxRef, profileDir, profileName, candidate, settings, lang, record, itemRec)
+        else if (candidate.method === 'registry') result = await applyRegistryRepair(ctxRef, profileDir, profileName, candidate, settings, lang, record, itemRec)
+        else result = { outcome: 'manual', detail: candidate.reasonText ?? '' }
+      } catch (error) {
+        const detail = oneLine(error?.message ?? error, 240)
+        let back = { ok: false, detail: 'no rollback target' }
+        try {
+          if (itemRec.rollback?.type === 'manifest') back = await rollbackManifestItem(ctxRef, settings, itemRec, false)
+          else if (itemRec.rollback?.type === 'registry') back = await restoreRegistryBackup(ctxRef, profileDir, settings, record, itemRec, { force: true })
+        } catch (rollbackError) { back = { ok: false, detail: oneLine(rollbackError?.message ?? rollbackError, 180) } }
+        result = { outcome: back.ok ? 'rolled-back' : 'failed', verified: false, rollbackAvailable: !back.ok, detail: 'repair threw: ' + detail + (back.ok ? '；已回滚' : '') }
+      }
+      itemRec.outcome = result.outcome
+      itemRec.detail = result.detail ?? ''
+      itemRec.verified = result.verified === true
+      if (result.outcome === 'repaired' && itemRec.verified !== true && settings.hotReload === true) itemRec.detail = (repairLangOf(lang) === 'en' ? 'Manifest/package changed and reload requested, but activation was not verified. ' : '已修改声明或包并请求热重载，但尚未验证激活。') + (itemRec.detail ?? '')
+      itemRec.rollbackAvailable = itemRec.rollbackAvailable === true && itemRec.rolledBack !== true && result.rollbackAvailable !== false
+      if (result.outcome === 'repaired') repaired.push(candidate.name)
+      else if (result.outcome !== 'skipped') unrepaired.push(candidate.name)
+      record.items.push(itemRec)
+      reportItems.push({ ...itemRec, outcomeText: repairOutcomeText(itemRec.outcome, lang, itemRec.verified === true) })
+      writeLog('repairItem', [candidate.name, candidate.method, itemRec.outcome, oneLine(itemRec.detail, 200)])
+      saveRepairRecord(record)
+    }
+    const outcomes = record.items.map((item) => item.outcome)
+    const hasRepaired = outcomes.includes('repaired')
+    const hasRestart = outcomes.includes('restart')
+    const hasBad = outcomes.some((o) => o === 'failed' || o === 'rolled-back' || o === 'manual')
+    if (outcomes.every((o) => o === 'repaired')) record.status = 'repaired'
+    else if (outcomes.every((o) => o === 'restart' || o === 'repaired') && hasRestart) record.status = hasRepaired || outcomes.length > 1 ? 'partial' : 'restart'
+    else if (outcomes.every((o) => o === 'rolled-back')) record.status = 'rolled-back'
+    else if (hasRepaired || hasRestart) record.status = 'partial'
+    else record.status = 'failed'
+    record.items = [...record.items, ...manualItems]
+    record.repaired = repaired
+    record.unrepaired = [...new Set([...unrepaired, ...manual.map((item) => item.name)])]
+    record.rollbackAvailable = record.items.some((item) => repairItemRollbackable(item))
+    record.manual = manual.map((item) => item.name)
+    const lastPub = repairSaveLast(record, lang)
+    record.detail = lastPub.statusText
+    saveRepairRecord(record)
+    return {
+      ok: record.status === 'repaired' || record.status === 'restart',
+      status: record.status,
+      id,
+      at: record.at,
+      hostVersion,
+      items: [...reportItems, ...manualItems.map((item) => ({ ...item, outcomeText: repairOutcomeText(item.outcome, lang) }))],
+      repaired,
+      unrepaired: record.unrepaired,
+      manual: record.manual,
+      detail: record.detail,
+      reason: record.detail,
+    }
+  } catch (error) {
+    const detail = oneLine(error?.message ?? error, 300)
+    writeLog('repairFailed', [detail])
+    return { ok: false, status: 'failed', id, at: new Date().toISOString(), hostVersion: repairHostVersion(ctxRef.ctx), items: record?.items ?? [], repaired: [], unrepaired: record?.items?.map((item) => item.name) ?? [], manual: record?.manual ?? [], detail: repairStrings(lang).failed + ': ' + detail, reason: repairStrings(lang).failed + ': ' + detail }
+  } finally {
+    repairing = null
+    releaseProfileLock(lock)
+    repairClearCaches()
+  }
+}
+
+function beginRepair(ctxRef, options = {}) {
+  if (repairing !== null || running !== null || switching !== null) return { started: false, busy: true, reason: repairStrings(settingsOf(ctxRef.config).lang).busy }
+  const id = 'repair-' + Date.now() + '-' + (repairSequence + 1)
+  const promise = repairAll(ctxRef, { ...options, id })
+  promise.catch((error) => { writeLog('repairFailed', [oneLine(error?.message ?? error, 300)]) })
+  return { started: true, id }
+}
+
+async function rollbackRepair(ctxRef, id, lang) {
+  const settings = settingsOf(ctxRef.config)
+  const l = repairLangOf(lang ?? settings.lang)
+  const strings = repairStrings(l)
+  if (repairing !== null || running !== null || switching !== null) return { ok: false, reason: strings.busy }
+  if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,120}$/u.test(id)) return { ok: false, reason: strings.badId }
+  const record = readRepairRecord(id)
+  if (record === null) return { ok: false, reason: strings.noRecord }
+  const profileDir = profileDirOf(ctxRef.ctx)
+  if (record.profileDir !== profileDir) return { ok: false, reason: repairLangOf(l) === 'en' ? 'Repair record belongs to another profile' : '这条修复记录属于另一个 profile' }
+  if (record.rolledBack === true) return { ok: true, unchanged: true, reason: strings.rolledBack }
+  const items = Array.isArray(record.items) ? record.items.filter((item) => repairItemRollbackable(item)) : []
+  if (items.length === 0) return { ok: false, reason: strings.noRollback }
+  const lock = takeProfileLock(profileDir, new Date())
+  if (!lock.ok) return { ok: false, reason: strings.busyLock }
+  repairing = { id, phase: 'rolling-back', index: 0, total: items.length, current: '', line: strings.rollingBack, startedAt: Date.now() }
+  const failures = []
+  try {
+    for (let i = 0; i < items.length; i += 1) {
+      const itemRec = items[i]
+      repairing = { ...repairing, phase: 'rolling-back', index: i + 1, current: itemRec.name, line: strings.rollingBack + ' ' + itemRec.name }
+      let result
+      try {
+        if (itemRec.rollback?.type === 'manifest') result = await rollbackManifestItem(ctxRef, settings, itemRec, true)
+        else if (itemRec.rollback?.type === 'registry') result = await restoreRegistryBackup(ctxRef, profileDir, settings, record, itemRec, { strict: true })
+        else result = { ok: false, detail: 'unknown rollback type' }
+      } catch (error) { result = { ok: false, detail: oneLine(error?.message ?? error, 200) } }
+      if (result.ok === true) {
+        itemRec.outcome = 'rolled-back'
+        itemRec.verified = false
+        itemRec.detail = (itemRec.detail ? itemRec.detail + '；' : '') + strings.rolledBack
+        itemRec.rollbackAvailable = false
+      } else {
+        failures.push({ name: itemRec.name, detail: result.detail ?? 'rollback failed' })
+      }
+      writeLog('repairItem', [itemRec.name, 'rollback', result.ok === true ? 'rolled-back' : 'failed', oneLine(result.detail ?? '', 200)])
+      saveRepairRecord(record)
+    }
+    const all = failures.length === 0
+    record.rolledBack = all
+    record.rolledBackAt = new Date().toISOString()
+    record.status = all ? 'rolled-back' : 'failed'
+    if (all) record.repaired = []
+    record.detail = all ? strings.rolledBack : strings.rollbackPartial
+    record.rollbackAvailable = record.items.some((item) => repairItemRollbackable(item))
+    saveRepairRecord(record)
+    repairSaveLast(record, l)
+    repairClearCaches()
+    return { ok: all, reason: all ? strings.rolledBack : strings.rollbackPartial + (failures.length ? '：' + failures.map((item) => item.name + ' ' + item.detail).join('; ') : '') }
+  } finally {
+    repairing = null
+    releaseProfileLock(lock)
+    repairClearCaches()
+  }
+}
+
+function repairToolSummary(report, lang) {
+  const strings = repairStrings(lang)
+  const status = report?.status ?? 'failed'
+  const detail = typeof report?.detail === 'string' && report.detail !== '' ? report.detail : ''
+  const verifiedAll = (report?.items ?? []).every((item) => item.outcome !== 'repaired' || item.verified === true)
+  const title = repairStatusText(status, lang, verifiedAll)
+  return {
+    status,
+    reason: status === 'busy' || status === 'locked' ? (detail || title) : title + (detail && detail !== title ? (lang === 'en' ? ': ' : '：') + detail : ''),
+    checked: Array.isArray(report?.items) ? report.items.length : 0,
+    updates: [],
+    installed: Array.isArray(report?.items) ? report.items.filter((item) => item.outcome === 'repaired' || item.outcome === 'restart').map((item) => item.name + '@' + (item.toVersion || item.version || '?') + ' [' + repairOutcomeText(item.outcome, lang, item.verified === true) + ']') : [],
+    skipped: Array.isArray(report?.items) ? report.items.filter((item) => item.outcome === 'manual' || item.outcome === 'skipped').map((item) => item.name + (lang === 'en' ? ': ' : '：') + (item.detail || repairOutcomeText(item.outcome, lang))) : [],
+    reload: status === 'restart' ? 'restart' : status === 'repaired' && (report?.items ?? []).every((item) => item.outcome !== 'repaired' || item.verified === true) ? 'done' : 'none',
+    repaired: Array.isArray(report?.repaired) ? report.repaired : [],
+    unrepaired: Array.isArray(report?.unrepaired) ? report.unrepaired : [],
+    repair: status,
+  }
+}
+
 function registerTool(ctx, config) {
   const tools = serviceOf(ctx, 'tools')
   if (tools === null || typeof tools.register !== 'function') return false
@@ -4998,8 +6553,8 @@ function registerTool(ctx, config) {
         properties: {
           action: {
             type: 'string',
-            enum: ['check', 'update', 'status'],
-            description: 'check 只查；update 查并装；status 看上一次的结果',
+            enum: ['check', 'update', 'status', 'repair'],
+            description: 'check 只查；update 查并装；status 看上一次的结果；repair 一键修复版本不兼容的已选插件（本地包只修声明，registry 包换装兼容版本；无法安全修复时给出诊断）',
           },
         },
         additionalProperties: false,
@@ -5016,6 +6571,9 @@ function registerTool(ctx, config) {
             installed: { type: 'array', items: { type: 'string' } },
             skipped: { type: 'array', items: { type: 'string' } },
             reload: { type: 'string' },
+            repaired: { type: 'array', items: { type: 'string' } },
+            unrepaired: { type: 'array', items: { type: 'string' } },
+            repair: { type: 'string' },
           },
           required: ['status'],
           additionalProperties: false,
@@ -5029,7 +6587,11 @@ function registerTool(ctx, config) {
         try {
           // 工具结果是给模型看的，也照设置里的语言出，别让 reason 变成 { code, args } 的裸 JSON。
           const lang = settingsOf(config).lang
-          const action = args?.action === 'check' || args?.action === 'update' ? args.action : 'status'
+          const action = args?.action === 'check' || args?.action === 'update' || args?.action === 'repair' ? args.action : 'status'
+          if (action === 'repair') {
+            const report = await repairAll({ ctx, config }, { lang })
+            return repairToolSummary(report, lang)
+          }
           if (action === 'status') {
             const seen = lastRun
             if (seen === null) return { status: 'done', reason: renderReason({ code: 'neverRun' }, lang), checked: 0, updates: [], installed: [], reload: 'none' }
@@ -5267,6 +6829,8 @@ function settingsSnapshot(config, ctxRef, lang) {
     // 这样既能确认忽略生效了，又留了一个反悔的入口。
     conflicts: split.kept,
     conflictsIgnored: split.dropped,
+    // 兼容修复的轻量状态；完整计划由 GET /repair 按需读取，避免 /state 轮询触发全盘扫描或网络请求。
+    repair: repairLiteSnapshot(lang),
     // 宿主的插件管理服务：只探测、不调用。这里把本机实际拿到的方法列出来，
     // 用来判断后续能不能用它替代市场自己的安装方案。
     // 保留期限也放在 state 里：设置页显示当前选择，并且按它算出「下次会清掉什么」。
@@ -5320,6 +6884,12 @@ function registerRoutes(scope, ctxRef) {
       if (method === 'GET' || method === 'HEAD') {
         if (suffix === '/state') {
           sendJson(res, 200, settingsSnapshot(ctxRef.config, ctxRef, url.searchParams.get('lang')))
+          return
+        }
+        if (suffix === '/repair') {
+          const lang = url.searchParams.get('lang') ?? settingsOf(ctxRef.config).lang
+          const state = await getRepairState(ctxRef, lang, url.searchParams.get('fresh') === '1')
+          sendJson(res, 200, state)
           return
         }
         if (suffix === '/logs') {
@@ -5621,6 +7191,29 @@ function registerRoutes(scope, ctxRef) {
           sendJson(res, 200, { ok: true, cancelled })
           return
         }
+        if (suffix === '/repair') {
+          const body = await readBody(req, 4096)
+          if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+            sendJson(res, 400, { error: 'bad json' })
+            return
+          }
+          const lang = url.searchParams.get('lang') ?? settingsOf(ctxRef.config).lang
+          const started = beginRepair(ctxRef, { lang, fresh: body.fresh === true })
+          sendJson(res, 200, started)
+          return
+        }
+        if (suffix === '/repair/rollback') {
+          const body = await readBody(req, 4096)
+          if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+            sendJson(res, 400, { error: 'bad json' })
+            return
+          }
+          const lang = url.searchParams.get('lang') ?? settingsOf(ctxRef.config).lang
+          const outcome = await rollbackRepair(ctxRef, typeof body.id === 'string' ? body.id : '', lang)
+          const state = await getRepairState(ctxRef, lang, true)
+          sendJson(res, outcome.ok === true ? 200 : 409, { ...outcome, repair: state })
+          return
+        }
         if (suffix === '/run') {
           const body = await readBody(req)
           const mode = body?.mode === 'check' ? 'check' : 'update'
@@ -5669,7 +7262,7 @@ function registerRoutes(scope, ctxRef) {
   }
 }
 
-export { snapshotPackageRows, collectDataFiles, dataOwnerOf, dataHome, cleanBackupRoot, versionSnapshotRoot, backupRoot, exportsRoot, exportVersionSnapshot, deleteVersionSnapshot, deletePackageBackup, importVersionSnapshot, createVersionSnapshot, listVersionSnapshots, restoreVersionSnapshot, versionSnapshotFile, dataNameKeys, dataFilesOf, aupdateHome, restoreManifests, splitAnswers, policyRejectionOf, installBatch, installOne, compareVersions, satisfiesRange, dshRequirementOf, dshRequirementOk, upgradeVerdict, pickRollbackTarget, readHistory, historyPath, distTagFor, cliRunner, dependencyList, installedVersion, registryTags, hotApply, runCycle, settingsOf, readOverrides, writeOverrides, takeProfileLock, releaseProfileLock, sessionAgeMinutes, activityReasons, settingsSnapshot, snapshotProfile, snapshotRoot, pruneSnapshots, nextDelayMinutes, readLogTail, logPath, pruneAll, pruneHistory, pruneLog, conflictsOf, conflictKey, applyConflictIgnore, healthOf, backupPackage, listBackups, pidAlive, looksLikeManager, toolNamesOf, pruneBackupsByAge, repositoryOf, extractVersionNotes, releaseNotesOf, admitRequest, activationFailureOf, fastFetchEnv, buildApprovalOf, cancelActiveRun, runOnce }
+export { snapshotPackageRows, collectDataFiles, dataOwnerOf, dataHome, cleanBackupRoot, versionSnapshotRoot, backupRoot, exportsRoot, exportVersionSnapshot, deleteVersionSnapshot, deletePackageBackup, importVersionSnapshot, createVersionSnapshot, listVersionSnapshots, restoreVersionSnapshot, versionSnapshotFile, dataNameKeys, dataFilesOf, aupdateHome, restoreManifests, splitAnswers, policyRejectionOf, installBatch, installOne, compareVersions, satisfiesRange, dshRequirementOf, dshRequirementOk, upgradeVerdict, pickRollbackTarget, readHistory, historyPath, distTagFor, cliRunner, dependencyList, installedVersion, registryTags, hotApply, runCycle, settingsOf, readOverrides, writeOverrides, takeProfileLock, releaseProfileLock, sessionAgeMinutes, activityReasons, settingsSnapshot, snapshotProfile, snapshotRoot, pruneSnapshots, nextDelayMinutes, readLogTail, logPath, pruneAll, pruneHistory, pruneLog, conflictsOf, conflictKey, applyConflictIgnore, healthOf, backupPackage, listBackups, pidAlive, looksLikeManager, toolNamesOf, pruneBackupsByAge, repositoryOf, extractVersionNotes, releaseNotesOf, admitRequest, activationFailureOf, fastFetchEnv, buildApprovalOf, cancelActiveRun, runOnce, planManifestRepair, scanLegacyRemote, buildRepairPlan, getRepairState, repairAll, beginRepair, rollbackRepair, verifyRepairActivation, repairSerializeManifest, repairRoot, repairStatusText, repairOutcomeText, parseVersion }
 
 export function apply(ctx, config) {
   const ctxRef = { ctx, config }
@@ -5860,4 +7453,3 @@ export function apply(ctx, config) {
 
   writeLog('ready', [settings.intervalMinutes, settings.autoApply === true, settings.hotReload === true])
 }
-

@@ -24,6 +24,10 @@ Expand any plugin to see its published versions; each row can be marked "do not 
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/feature-3-en-dark.svg"><img src="docs/assets/feature-3-en-light.svg" width="260" alt="Applied in place: no restart"></picture>
 </p>
 
+## One-click compatibility repair (1.0.9)
+
+The Versions page now ends with a compatibility repair card. It lists selected profile plugins rejected by the running host: local plugins only get outdated engines.dsh or DSH peer declarations corrected; registry plugins are switched to a compatible release. Changes are backed up, reloaded through the host, and rolled back automatically if the host rejects them or the target entry is not active. Plugins whose code needs an API migration are not guessed at; the card shows diagnostics and commands you can run. See the documented limits in the English guide.
+
 ## Features
 
 - **Scheduled checks**: minutes / hours / days / daily-at schedules, checks on start, yields while sessions are busy, backs off after failures.

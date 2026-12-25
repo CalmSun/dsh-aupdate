@@ -362,3 +362,15 @@ holder — passes through untranslated, because translating it would only mislea
 
 You can read this file straight from the settings page (see above). Point it
 elsewhere with `DSH_AUTO_UPDATE_LOG`.
+
+## One-click compatibility repair (1.0.9)
+
+The repair card at the bottom of Versions reads the current host state and lists selected bundles explicitly rejected by native pluginManager with incompatible-version. It shows the host version, source, old and proposed requirements, and target version. Only eligible projects are changed; disabled or unrelated plugins are not touched.
+
+- **Local link:/file: sources:** only engines.dsh (when present) or outdated DSH peer ranges are changed. Other fields stay intact. Atomic replacement preserves indentation, line endings and inline comments without modifying other names of a hard-linked manifest. Source code, user configuration, registry packages under node_modules, and host installation files are not modified. Legacy remote.<namespace> access needs an API migration; the card reports file, line, pattern and copyable commands for manual or upstream repair.
+- **Registry sources:** pick the highest non-deprecated stable compatible release from the same registry, including an older release when needed. Reinstall through the profile command channel with backups of the original package and profile files. Installation failure, version mismatch or rejection on readback restores the item changed by this repair. A missing compatible version, unparseable target, unmanageable bundle or unreachable registry is reported instead of guessed.
+- **Verification and rollback:** native readback must show an enabled bundle with no compatibility error, live declared rows whose fibers are active, and no diagnostic before the UI reports verified activation. That does not exercise every business feature. If hot apply is disabled or the host requests a restart, the card only reports files saved and pending a restart. With no native verifier, it reports that a reload was requested and activation was not verified. Rollback checks versions/hashes and refuses to overwrite your subsequent manual edits. It restores only this repair's items.
+- **Recovery and coordination:** originals and JSON records live under aupdate-repairs in the plugin data directory. Repair shares busy state and the profile lock with installation, version switching and uninstall. It never grants allow-version, which only waives a risk check, and does not redo manual repairs that are already compatible.
+- **Interfaces:** GET repair returns the plan, progress and recent result; POST repair starts work in the background; POST repair/rollback reverts a specific record. POST accepts JSON objects up to 4 KiB. The plugin_updater tool also supports action: repair.
+
+Commands must name the intended profile and an existing compatible release. A regular profile uses dsh plugin --profile <profile> add <package@version>. Manage a desktop profile through its desktop-provided CLI rather than another terminal while the desktop app is running; diagnostics show the applicable entry. Never use allow-version as a substitute for a repair.

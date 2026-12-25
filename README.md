@@ -24,6 +24,10 @@
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/feature-3-zh-CN-dark.svg"><img src="docs/assets/feature-3-zh-CN-light.svg" width="260" alt="就地生效: 不用重启"></picture>
 </p>
 
+## 一键兼容修复（1.0.9）
+
+「版本管理」底部新增**一键修复兼容性问题**卡片。它会找出当前 profile 中已选、但因版本不兼容被 DSH 拒绝的插件：本地插件只修正过旧的 engines.dsh / DSH peer 声明，注册表插件换装兼容版本；变更前备份，宿主重载后回读，未激活或失败时自动恢复。需要改业务代码或依赖旧接口的插件不会被自动猜测修复，会给出原因与可执行命令。详细边界见[使用说明](docs/guide.zh-CN.md)。
+
 ## 功能一览
 
 - **定时检查**：分钟间隔 / 小时 / 天 / 每日四种节奏，启动即查、会话忙时自动让开、失败按抑制时长避让。
