@@ -1467,6 +1467,16 @@ window.__ModuleLoader__.load({
   .dsh-au-repair-notice.dsh-au-repair-err{color:#ff8aa8}
 }
 
+/* ── 1.1.0：细节与动效收口 ─────────────────────────────────────────
+   修复卡片入场与状态切换用轻过渡；键盘焦点环统一，减少动态效果下全部关闭。 */
+@keyframes dsh-au-card-in{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+.dsh-au-repair-result,.dsh-au-repair-progress{animation:dsh-au-card-in .22s var(--au-ease) both;transition:border-color .2s var(--au-ease),background-color .2s var(--au-ease)}
+.dsh-au-repair-item{transition:border-color .16s var(--au-ease),background-color .16s var(--au-ease)}
+.dsh-au-wrap :is(button,input,summary,a):focus-visible{outline:2px solid var(--au-blue,#2f6bff);outline-offset:2px}
+@media (prefers-reduced-motion:reduce){
+  .dsh-au-repair-result,.dsh-au-repair-progress,.dsh-au-repair-item{animation:none!important;transition:none!important}
+}
+
 `
 
     /** 只注入一次：id 存在就跳过，重复挂载/热更新都不会叠出第二份样式表。 */
@@ -3379,6 +3389,11 @@ window.__ModuleLoader__.load({
         let timer = null
         const tick = async () => {
           if (cancelled || !aliveRef.current) return
+          // 页面不可见时不轮询 /repair；回到前台由 onVisible 立即补一次。
+          if (typeof document !== 'undefined' && document.hidden) {
+            timer = setTimeout(() => { void tick() }, REPAIR_POLL_MS)
+            return
+          }
           let next = null
           let ok = false
           try {
@@ -3408,12 +3423,18 @@ window.__ModuleLoader__.load({
             timer = setTimeout(() => { void tick() }, REPAIR_POLL_MS)
             return
           }
+          // 本轮修复已结算：清掉上一轮残留的启动失败提示，避免与新结果并排显示。
+          setNotice(null)
           startedIdRef.current = ''
           startedAtRef.current = 0
           startedBaselineRef.current = ''
           setWatching(false)
           void loadPlan(true)
         }
+        const onVisible = () => {
+          if (typeof document !== 'undefined' && document.visibilityState === 'visible') void tick()
+        }
+        document.addEventListener('visibilitychange', onVisible)
         if (watchKickRef.current) {
           watchKickRef.current = false
           void tick()
@@ -3423,6 +3444,7 @@ window.__ModuleLoader__.load({
         return () => {
           cancelled = true
           if (timer !== null) clearTimeout(timer)
+          document.removeEventListener('visibilitychange', onVisible)
         }
       }, [pollingActive, watchKick, langKey, commitRepair, loadPlan])
 
@@ -3613,7 +3635,8 @@ window.__ModuleLoader__.load({
       const unrepairedNames = last && Array.isArray(last.unrepaired) ? last.unrepaired.filter((name) => typeof name === 'string' && name !== '') : []
       const resultStatusText = last ? repairStatusLabel(last.status) : ''
       // repaired 只有在逐项 verified===true 时才代表已验证激活；有未验证项时不得沿用「已生效」的顶部结论。
-      const awaitingTop = last !== null && last.status === 'repaired' && items.some((item) => item.outcome === 'repaired' && item.verified !== true)
+      // 部分完成里若仍有「已修复但未验证激活」的项，顶部也不能显示成已生效。
+      const awaitingTop = last !== null && (last.status === 'repaired' || last.status === 'partial') && items.some((item) => item.outcome === 'repaired' && item.verified !== true)
       const resultTone = awaitingTop ? 'warn' : (last ? (REPAIR_RESULT_TONE[last.status] || '') : '')
       const backendStatusText = last && !awaitingTop && typeof last.statusText === 'string' ? last.statusText : ''
 
@@ -4029,8 +4052,10 @@ window.__ModuleLoader__.load({
       // 空闲时 15 秒拉一次 /state（不碰 registry），够让统计跟上后台轮次；
       // 切版本/跑一轮期间改回 3 秒，进度才跟得上。页面不可见时跳过轮询，
       // 重新可见时立刻补一次，既不浪费扫描也不让数据停在旧值。
+      // 修复/切版本也在后台改文件与热重载，主 state 要跟着加速轮询；否则修复完成后统计卡会停在旧值。
+      const activeBackground = state?.repair?.busy === true || state?.running === true || state?.switching === true
       useEffect(() => {
-        const every = busy === '' ? 15000 : 3000
+        const every = busy === '' && !activeBackground ? 15000 : 3000
         const timer = setInterval(() => {
           if (typeof document !== 'undefined' && document.hidden) return
           void reload()
@@ -4043,7 +4068,7 @@ window.__ModuleLoader__.load({
           clearInterval(timer)
           document.removeEventListener('visibilitychange', onVisible)
         }
-      }, [busy, reload])
+      }, [busy, activeBackground, reload])
 
       const post = useCallback(async (path, body) => {
         try {

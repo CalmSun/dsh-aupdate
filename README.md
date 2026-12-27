@@ -12,7 +12,7 @@
 
 ![版本管理](assets/screenshot-1-versions.png)
 
-「插件」页顶栏的**版本管理**是主界面：工具条、四格现状数字、插件列表、更新记录、运行日志、关于。以上为 1.0.7 运行界面实拍，截图只裁取插件区域。
+「插件」页顶栏的**版本管理**是主界面：工具条、四格现状数字、插件列表、更新记录、运行日志、关于。以上为 1.1.0 同系界面实拍，截图只裁取插件区域，不含侧栏与个人信息。
 
 ![版本级忽略](assets/screenshot-5-version-ignore.png)
 
@@ -24,9 +24,16 @@
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/feature-3-zh-CN-dark.svg"><img src="docs/assets/feature-3-zh-CN-light.svg" width="260" alt="就地生效: 不用重启"></picture>
 </p>
 
-## 一键兼容修复（1.0.9）
+## 一键兼容修复（1.0.9 起）
 
 「版本管理」底部新增**一键修复兼容性问题**卡片。它会找出当前 profile 中已选、但因版本不兼容被 DSH 拒绝的插件：本地插件只修正过旧的 engines.dsh / DSH peer 声明，注册表插件换装兼容版本；变更前备份，宿主重载后回读，未激活或失败时自动恢复。需要改业务代码或依赖旧接口的插件不会被自动猜测修复，会给出原因与可执行命令。详细边界见[使用说明](docs/guide.zh-CN.md)。
+
+## 1.1.0 细节打磨
+
+- **修复状态按 profile 隔离**：最近一次修复结果与计划缓存都带上所属 profile 根，切换 profile 或改数据目录不会把上一份结果串进当前界面；获取修复计划失败时写入 `repairPlanFailed` 日志。
+- **后台任务联动轮询**：一键修复或切版本在后台运行时，主页 `/state` 自动加速到 3 秒刷新；页面不可见时暂停 `/repair` 轮询，回到前台立即补一次。
+- **结果判定更严谨**：「部分完成」里只要还存在「已修复但未验证激活」的条目，顶部徽标与配色就不会显示成已生效；修复结算后清掉旧提示，避免新旧消息并列。
+- **细节与动效**：修复结果/进度卡加入轻入场过渡与状态色过渡，统一按钮、输入框与链接的键盘焦点环；`prefers-reduced-motion` 下全部关闭。
 
 ## 功能一览
 
@@ -54,7 +61,7 @@ https://github.com/CalmSun/dsh-aupdate
 或者用命令行装到指定的 profile：
 
 ```sh
-dsh plugin --profile desktop add dsh-aupdate@1.0.8
+dsh plugin --profile desktop add dsh-aupdate@1.1.0
 ```
 
 装完重启 DSH 一次（宿主半边需要新一世代才加载），之后在插件页 `dsh-aupdate` 那一行里改设置。
@@ -64,7 +71,7 @@ dsh plugin --profile desktop add dsh-aupdate@1.0.8
 
 | 项目 | 当前依据 |
 | --- | --- |
-| 源码版本 | `1.0.8` · 以 [package.json](package.json) 为准 |
+| 源码版本 | `1.1.0` · 以 [package.json](package.json) 为准 |
 | 分发方式 | `npm` · [Releases](https://github.com/CalmSun/dsh-aupdate/releases) |
 | DSH 兼容声明 | `engines.dsh: >=0.2.0-rc.1` |
 | 本轮实测宿主 | DSH `0.3.0-rc.2`（隔离 profile 与桌面 profile） |

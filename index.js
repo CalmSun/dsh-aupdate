@@ -58,7 +58,7 @@ let running = null
 // 真正的跨进程互斥仍由 profile 锁（.aupdate-install.lock）负责。
 let repairing = null
 let lastRepair = null
-let repairStatusCache = { at: 0, profileDir: '', value: null }
+let repairStatusCache = { at: 0, profileDir: '', lang: '', value: null }
 let repairSequence = 0
 // 「被让开」这条日志的节流状态：同一个原因短时间内只写一次。
 const GATE_LOG_INTERVAL_MS = 10 * 60 * 1000
@@ -5652,9 +5652,10 @@ async function buildRepairPlan(ctx, profileDir, settings, lang, options = {}) {
 }
 
 function readLastRepair() {
-  if (lastRepair === null) {
+  // 修复记录按 profile 隔离：换 profile（或测试改了 AUPDATE_HOME）时不能沿用上一份 last.json。
+  if (lastRepair === null || lastRepair.profileDir !== repairRoot()) {
     const raw = readJson(repairLastPath())
-    if (isPlainObject(raw)) lastRepair = raw
+    lastRepair = isPlainObject(raw) ? raw : null
   }
   return lastRepair
 }
@@ -5690,7 +5691,7 @@ async function getRepairState(ctxRef, lang, fresh = false) {
   const profileDir = profileDirOf(ctxRef.ctx)
   const settings = settingsOf(ctxRef.config)
   const cached = repairStatusCache.value
-  const cacheValid = cached !== null && repairStatusCache.profileDir === profileDir && repairStatusCache.lang === l && Date.now() - repairStatusCache.at < REPAIR_TTL_MS
+  const cacheValid = cached !== null && repairStatusCache.profileDir === profileDir && repairStatusCache.lang === l && repairStatusCache.root === repairRoot() && Date.now() - repairStatusCache.at < REPAIR_TTL_MS
   let plan = cached
   if (!cacheValid || fresh === true) {
     try {
@@ -5698,8 +5699,9 @@ async function getRepairState(ctxRef, lang, fresh = false) {
     } catch (error) {
       plan = repairPlanEmpty(dshVersion(), repairProfileName(ctxRef.ctx, profileDir))
       plan.error = oneLine(error?.message ?? error, 200)
+      writeLog('repairPlanFailed', [plan.error])
     }
-    repairStatusCache = { at: Date.now(), profileDir, lang: l, value: plan }
+    repairStatusCache = { at: Date.now(), profileDir, lang: l, root: repairRoot(), value: plan }
   }
   return { ...repairLiteSnapshot(l), plan }
 }
@@ -5770,7 +5772,7 @@ function restoreProfileFiles(profileDir, backupDir, rows, options = {}) {
 function repairClearCaches() {
   try { versionCache.clear() } catch {}
   try { invalidateScanCache() } catch {}
-  try { repairStatusCache = { at: 0, profileDir: '', value: null } } catch {}
+  try { repairStatusCache = { at: 0, profileDir: '', lang: '', root: '', value: null } } catch {}
 }
 
 async function verifyRepairActivation(ctx, pkgName) {
@@ -5853,6 +5855,8 @@ function repairSaveLast(record, lang) {
     unrepaired: Array.isArray(record.unrepaired) ? record.unrepaired : [],
     rollbackAvailable: record.rollbackAvailable === true && record.rolledBack !== true,
   }
+  // 随记录一起保存自己的 profile 根，读回时据此判断是否跨 profile。
+  publicLast.profileDir = repairRoot()
   lastRepair = publicLast
   try { atomicWriteJson(repairLastPath(), publicLast) } catch (error) { writeLog('repairFailed', ['save last: ' + oneLine(error?.message ?? error, 160)]) }
   return publicLast
@@ -6768,6 +6772,7 @@ function settingsSnapshot(config, ctxRef, lang) {
     registry: settings.registry,
     // 运行中的进度：没在跑时为 null，设置页据此决定要不要显示进度条。
     progress: progress === null ? null : { ...progress },
+    switching: switching !== null,
     running: running !== null,
     cancelRequested: running !== null && cancelRequested === true,
     // 只有检查/安装阶段能取消；生效阶段子进程已退出，界面据此隐藏取消按钮。

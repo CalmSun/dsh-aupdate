@@ -12,7 +12,7 @@
 
 ![Versions tab](assets/screenshot-1-versions.png)
 
-The **Versions** tab in the plugins page is the main screen: toolbar, four status numbers, plugin list, update history, run log, about. Captured from the running 1.0.7 UI, cropped to the plugin area only.
+The **Versions** tab in the plugins page is the main screen: toolbar, four status numbers, plugin list, update history, run log, about. Captured from the running UI, cropped to the plugin area only (no sidebar or personal information).
 
 ![Per-version ignore](assets/screenshot-5-version-ignore.png)
 
@@ -24,9 +24,16 @@ Expand any plugin to see its published versions; each row can be marked "do not 
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/feature-3-en-dark.svg"><img src="docs/assets/feature-3-en-light.svg" width="260" alt="Applied in place: no restart"></picture>
 </p>
 
-## One-click compatibility repair (1.0.9)
+## One-click compatibility repair (since 1.0.9)
 
 The Versions page now ends with a compatibility repair card. It lists selected profile plugins rejected by the running host: local plugins only get outdated engines.dsh or DSH peer declarations corrected; registry plugins are switched to a compatible release. Changes are backed up, reloaded through the host, and rolled back automatically if the host rejects them or the target entry is not active. Plugins whose code needs an API migration are not guessed at; the card shows diagnostics and commands you can run. See the documented limits in the English guide.
+
+## 1.1.0 polish
+
+- **Profile-scoped repair state**: the last repair result and plan cache are bound to their profile root, so switching profiles or data homes never carries stale results into another profile; plan errors are logged as `repairPlanFailed`.
+- **Coordinated background polling**: main `/state` polling speeds up to 3 seconds while a repair or version switch is in progress; `/repair` polling pauses while the page is hidden and resumes immediately when visible.
+- **Stricter result labels**: when a partial repair still has an "installed but activation unverified" item, the top badge and tone never claim full success; stale notices are cleared when a repair settles.
+- **Motion and focus polish**: subtle entrance/state transitions on the repair result and progress cards, a consistent keyboard focus ring, and full `prefers-reduced-motion` opt-out.
 
 ## Features
 
@@ -54,7 +61,7 @@ https://github.com/CalmSun/dsh-aupdate
 Or from the command line for a profile you control:
 
 ```sh
-dsh plugin --profile desktop add dsh-aupdate@1.0.8
+dsh plugin --profile desktop add dsh-aupdate@1.1.0
 ```
 
 Restart DSH once afterwards (the host half loads on the next generation); then change settings from the `dsh-aupdate` row in the plugins page. The plugin queues itself last so it cannot swap itself out mid-update.
@@ -63,7 +70,7 @@ Restart DSH once afterwards (the host half loads on the next generation); then c
 
 | Item | Current source of truth |
 | --- | --- |
-| Source version | `1.0.8` · see [package.json](package.json) |
+| Source version | `1.1.0` · see [package.json](package.json) |
 | Distribution | `npm` · [Releases](https://github.com/CalmSun/dsh-aupdate/releases) |
 | Declared DSH range | `engines.dsh: >=0.2.0-rc.1` |
 | Host tested this release | DSH `0.3.0-rc.2` (isolated profile and desktop profile) |
