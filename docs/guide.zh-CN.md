@@ -63,7 +63,11 @@ https://github.com/CalmSun/dsh-aupdate
 |---|---|---|
 | `exclude` | `[]` | 不更新的包；填了就一直不参与自动更新 |
 | `allowMajor` | `true` | 关掉后只在同一主版本内升级 |
-| `allowPrerelease` | `false` | 关掉后不装预发布；`next` 标签不受影响 |
+| `allowPrerelease` | `false` | 关掉后不装普通包的预发布；`@deepseek-ai/dsh-*` 官方包的 `next` 标签仍不受影响 |
+| `prereleaseNextTag` | `true` | 仅在 `allowPrerelease` 开启时生效：普通包除 `latest` 外同时查 `next` 标签，高于当前版且通过预检则列入候选 |
+| `prereleaseAll` | `false` | 仅在 `allowPrerelease` 开启时生效：额外用 `/versions` 元数据扫描全量预发布版本（缓存 5 分钟，避免每轮拉全量 `packument`） |
+| `githubReleaseCheck` | `true` | 允许本地 `file:*.tgz` 包按已装包 `package.json` 的 `repository` / `homepage` / `bugs` 自动识别 GitHub 仓库并检查 Release；显式映射不受此开关限制 |
+| `githubSources` | `{}` | 显式「包名 → GitHub 仓库」映射（界面每行填 `dsh-ops = T-Auto/dsh-ops` 或仓库 URL）；配了映射的本地 tgz 包总会检查 GitHub Release |
 | `idleOnly` | `true` | 忙的时候不动手（见下节） |
 | `hotReload` | `true` | 装完就地生效，否则等重启 |
 | `maxPerCycle` | `0` | 一轮最多装几个，0 表示不限 |

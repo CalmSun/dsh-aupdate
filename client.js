@@ -307,6 +307,18 @@ window.__ModuleLoader__.load({
       gateLocked: '另一个进程正在装：{who}',
         allowPrerelease: '允许预发布版本',
         allowPrereleaseHint: '关闭时只装正式版；走 next 标签的 DSH 本体不受影响',
+        prereleaseNextTag: '检查 next 标签',
+        prereleaseNextTagHint: '开启预发布后，额外看各包 npm next 标签指向的版本（需高于当前版）',
+        prereleaseAll: '扫描全部预发布版本',
+        prereleaseAllHint: '开启预发布后，连没挂在标签上的预发布版也一起扫；候选更多，按需打开',
+        githubReleaseCheck: 'GitHub Release 更新源',
+        githubReleaseCheckHint: '对 file: tgz 本地包（如 dsh-ops）读取其 package.json 声明的 GitHub 仓库，检查 Release 新版本；下载后核对 SHA256（若上游提供摘要）与 engines.dsh，通过宿主 plugin add 安装',
+        githubSources: 'GitHub 仓库映射（可选）',
+        githubSourcesHint: '每行一条「包名 = owner/repo」，也可粘贴仓库链接。配了映射的包总是启用 GitHub 源（即使发在 npm），且优先于自动识别；留空行或无效行不会保存',
+        versionsGithubTag: 'GitHub',
+        upPreBadge: '预发布',
+        upPreTitle: '预发布版本（alpha / beta / rc 等），稳定性低于正式版',
+        upPreTitleNext: '预发布版本 · 来自 npm next 标签，稳定性低于正式版',
         logs: '运行日志',
         logsHint: '插件最近写了什么。装完包、查到新版本、失败原因都在这里',
         logsEmpty: '还没有日志；这个 profile 下这次启动还没跑过检查',
@@ -694,6 +706,18 @@ window.__ModuleLoader__.load({
       gateLocked: 'another process is installing: {who}',
         allowPrerelease: 'Allow prereleases',
         allowPrereleaseHint: 'Off installs stable only; DSH itself on the next tag is unaffected',
+        prereleaseNextTag: 'Check next tag',
+        prereleaseNextTagHint: 'With prereleases on, also check npm next tags when newer than installed',
+        prereleaseAll: 'Scan all prerelease versions',
+        prereleaseAllHint: 'With prereleases on, also scan untagged prereleases; more candidates, enable as needed',
+        githubReleaseCheck: 'GitHub Release update source',
+        githubReleaseCheckHint: 'For local file: tgz packages (e.g. dsh-ops), check GitHub Releases from package.json repository. Downloads verify SHA256 (when provided) and engines.dsh before installing via host plugin add',
+        githubSources: 'GitHub repository mapping (optional)',
+        githubSourcesHint: 'One per line: "pkg = owner/repo" (repository URLs also accepted). Mapped packages always use GitHub Releases (even npm packages) and take priority over auto-detection; invalid lines are not saved',
+        versionsGithubTag: 'GitHub',
+        upPreBadge: 'Prerelease',
+        upPreTitle: 'Prerelease version (alpha / beta / rc etc.); less stable than a release',
+        upPreTitleNext: 'Prerelease version · from the npm next tag; less stable than a release',
         logs: 'Run log',
         logsHint: 'What the plugin has been doing: installs, new versions found, failure reasons',
         logsEmpty: 'No log lines yet; no check has run in this profile since it started',
@@ -1112,6 +1136,7 @@ window.__ModuleLoader__.load({
    不写死某个色值——写死了暗色主题就只剩一团看不清的深字。 */
 .dsh-au-badge.ok{color:color-mix(in srgb,var(--au-success) 72%,var(--au-ink));border-color:color-mix(in srgb,var(--au-success) 55%,transparent);background:color-mix(in srgb,var(--au-success) 16%,transparent)}
 .dsh-au-badge.warn{color:color-mix(in srgb,var(--au-warn) 62%,var(--au-ink));border-color:color-mix(in srgb,var(--au-warn) 55%,transparent);background:color-mix(in srgb,var(--au-warn) 18%,transparent)}
+.dsh-au-pretag{font-size:11.5px;line-height:1.55;padding:0 7px;cursor:default}
 .dsh-au-badge.err{color:color-mix(in srgb,var(--au-err) 72%,var(--au-ink));border-color:color-mix(in srgb,var(--au-err) 55%,transparent);background:color-mix(in srgb,var(--au-err) 16%,transparent)}
 .dsh-au-badge.run{color:color-mix(in srgb,var(--au-blue) 72%,var(--au-ink));border-color:color-mix(in srgb,var(--au-blue) 55%,transparent);background:color-mix(in srgb,var(--au-blue) 16%,transparent)}
 
@@ -1755,6 +1780,77 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * GitHub 仓库映射输入框：「包名 = owner/repo」每行一条。
+     * 必须保留本地文本 state：用户敲到一半的 `dsh-ops = ` 行在后端规范化后是空值，
+     * 若每次 render 都从 props.value 拼字符串，输入框会把光标后面的内容吃掉。
+     * 只有外部值与当前文本解析结果不一致时才回写文本。
+     */
+    function parseGithubSourcesText(text) {
+      const out = {}
+      for (const rawLine of String(text || '').split('\n')) {
+        const line = rawLine.replace(/#.*$/u, '').trim()
+        if (line === '') continue
+        const at = line.indexOf('=')
+        if (at <= 0) continue
+        const pkg = line.slice(0, at).trim()
+        const repoRaw = line.slice(at + 1).trim()
+        if (!/^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/u.test(pkg)) continue
+        const clean = repoRaw
+          .replace(/^git\+/iu, '')
+          .replace(/^github:/iu, '')
+          .replace(/^(?:https?:\/\/|git:\/\/|ssh:\/\/)github\.com\//iu, '')
+          .replace(/^git@github\.com:/iu, '')
+        const parts = clean.split(/[/#?]/u).filter(Boolean)
+        if (parts.length < 2) continue
+        const owner = parts[0]
+        const repo = parts[1].replace(/\.git$/iu, '')
+        if (!/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})?$/u.test(owner)) continue
+        if (!/^[A-Za-z0-9._-]{1,100}$/u.test(repo) || repo === '.' || repo === '..' || repo.startsWith('.')) continue
+        out[pkg] = owner + '/' + repo
+      }
+      return out
+    }
+
+    function formatGithubSources(value) {
+      if (value === null || typeof value !== 'object' || Array.isArray(value)) return ''
+      return Object.keys(value).sort().map((key) => key + ' = ' + value[key]).join('\n')
+    }
+
+    function GithubSourcesField(props) {
+      useLang()
+      const value = props.value !== null && typeof props.value === 'object' && !Array.isArray(props.value) ? props.value : {}
+      const valueKey = JSON.stringify(value)
+      const [text, setText] = useState(() => formatGithubSources(value))
+      useEffect(() => {
+        const current = parseGithubSourcesText(text)
+        if (JSON.stringify(current) !== JSON.stringify(value)) {
+          setText(formatGithubSources(value))
+        }
+      }, [valueKey])
+      return h('textarea', {
+        value: text,
+        rows: 3,
+        spellcheck: false,
+        placeholder: 'dsh-ops = T-Auto/dsh-ops',
+        className: S.url,
+        style: {
+          width: '100%',
+          boxSizing: 'border-box',
+          minHeight: '76px',
+          resize: 'vertical',
+          fontFamily: 'ui-monospace, SFMono-Regular, Consolas, monospace',
+          padding: '8px 10px',
+          lineHeight: '1.5',
+        },
+        onChange: (event) => {
+          const nextText = event.target.value
+          setText(nextText)
+          props.onChange(parseGithubSourcesText(nextText))
+        },
+      })
+    }
+
+    /**
      * 「关于 aupdate」信息组。
      *
      * 照 Bloom 设置页的「关于 Bloom」做：版本、更新日志、仓库、反馈四行纯信息，
@@ -2016,6 +2112,20 @@ window.__ModuleLoader__.load({
           h('h3', { className: S.h }, T.policy),
           h(SwitchRow, { label: T.allowMajor, hint: T.allowMajorHint, value: draft.allowMajor, onChange: (v) => patch('allowMajor', v) }),
           h(SwitchRow, { label: T.allowPrerelease, hint: T.allowPrereleaseHint, value: draft.allowPrerelease, onChange: (v) => patch('allowPrerelease', v) }),
+          h(SwitchRow, { label: T.prereleaseNextTag, hint: T.prereleaseNextTagHint, value: draft.prereleaseNextTag !== false, onChange: (v) => patch('prereleaseNextTag', v), disabled: !draft.allowPrerelease }),
+          h(SwitchRow, { label: T.prereleaseAll, hint: T.prereleaseAllHint, value: draft.prereleaseAll === true, onChange: (v) => patch('prereleaseAll', v), disabled: !draft.allowPrerelease }),
+        ),
+        h('div', { className: S.card },
+          h('h3', { className: S.h }, T.githubReleaseCheck),
+          h(SwitchRow, { label: T.githubReleaseCheck, hint: T.githubReleaseCheckHint, value: draft.githubReleaseCheck !== false, onChange: (v) => patch('githubReleaseCheck', v) }),
+          h('div', { className: S.labelBox },
+            h('span', { className: S.label }, T.githubSources),
+            h('span', { className: S.hint }, T.githubSourcesHint),
+          ),
+          h(GithubSourcesField, {
+            value: draft.githubSources,
+            onChange: (map) => patch('githubSources', map),
+          }),
         ),
         // 安装源 + 兼容性预检（0.8.0 借自 dsh-plugin-upgrader，见 docs/BORROWED-FROM-UPGRADER.md）。
         h('div', { className: S.card },
@@ -2285,20 +2395,33 @@ window.__ModuleLoader__.load({
      * 「名字 1.0 -> 1.1」。两种都要能显示——旧数据不该因为升级就变成
      * undefined。之前正是只按对象读，句子条目全是 undefined ? → ?。
      */
+    /** 判断目标版本是否带预发布后缀（alpha/beta/rc 等），忽略 +build 元数据。 */
+    function isPrereleaseVersion(version) {
+      const raw = String(version ?? '').trim().replace(/^[v=]/iu, '').split('+')[0]
+      return /^\d+\.\d+\.\d+-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*$/u.test(raw)
+    }
+
+    /** 预发布徽标：琥珀色胶囊，悬停说明含义；若来自 next 标签一并点出。 */
+    function preBadge(version, tag) {
+      if (!isPrereleaseVersion(version)) return null
+      const title = tag === 'next' ? T.upPreTitleNext : T.upPreTitle
+      return h('span', { className: 'dsh-au-badge warn dsh-au-pretag', title }, T.upPreBadge)
+    }
+
     function describeUpdate(item) {
       if (typeof item === 'string') {
         const text = item.trim()
         if (text === '') return null
         const match = /^(.*) (\S+) -> (\S+)$/u.exec(text)
-        if (match === null) return { name: text, versions: '' }
-        return { name: match[1], versions: match[2] + ' → ' + match[3] }
+        if (match === null) return { name: text, versions: '', to: '' }
+        return { name: match[1], versions: match[2] + ' → ' + match[3], to: match[3] }
       }
       if (item === null || typeof item !== 'object') return null
       const name = typeof item.name === 'string' ? item.name : ''
       if (name === '') return null
       const from = typeof item.from === 'string' && item.from !== '' ? item.from : '?'
       const to = typeof item.to === 'string' && item.to !== '' ? item.to : '?'
-      return { name, versions: from + ' → ' + to }
+      return { name, versions: from + ' → ' + to, to }
     }
 
     /**
@@ -2388,6 +2511,14 @@ window.__ModuleLoader__.load({
             verEl.className = 'dsh-au-toast-ver'
             verEl.textContent = row.versions
             line.appendChild(verEl)
+          }
+          if (isPrereleaseVersion(row.to)) {
+            const tagEl = doc.createElement('span')
+            tagEl.className = 'dsh-au-badge warn dsh-au-pretag'
+            tagEl.style.marginLeft = '6px'
+            tagEl.textContent = T.upPreBadge
+            tagEl.title = T.upPreTitle
+            line.appendChild(tagEl)
           }
           list.appendChild(line)
         }
@@ -2678,6 +2809,7 @@ window.__ModuleLoader__.load({
               updates.map((row, index) => h('div', { key: row.name + ':' + index, className: 'dsh-au-line' },
                 h('span', { className: S.pkgName, title: row.name }, row.name),
                 row.versions === '' ? null : h('span', { className: S.pkgVer }, row.versions),
+                preBadge(row.to),
               )),
             )
           : null,
@@ -4429,10 +4561,11 @@ window.__ModuleLoader__.load({
                       item.ok === false ? h('span', { className: S.bad, title: T.versionsNeed.replace('{r}', item.need || '?') }, T.versionsBlocked) : null,
                       item.version === '' ? h('span', { className: S.pivot }, T.pkgsNotInstalled) : null,
                       next !== undefined ? h('span', { className: S.pivot }, T.versionsUpgradable) : null,
+                      item.kind === 'file' ? h('span', { className: S.pivot, title: T.githubReleaseCheck }, T.versionsGithubTag) : null,
                       h('button', { type: 'button', className: S.btn, 'aria-expanded': expanded, onClick: () => void openVersions(item.name) }, expanded ? T.versionsHide : T.versionsShow),
                       // 卸载只在这台宿主自己装过、且不是本插件自己的行上出现：
                       // 它是最小场景（用户明确点删除），不是通用插件管理面板。
-                      item.name !== 'dsh-aupdate'
+                      item.name !== 'dsh-aupdate' && item.kind !== 'file'
                         ? h('button', {
                             type: 'button',
                             className: confirmingUninstall === item.name ? S.btnPrimary : S.btn,
@@ -4454,6 +4587,7 @@ window.__ModuleLoader__.load({
                                       .replace('{m}', String((listed.versions ?? []).length))
                                   : T.versionsTotal.replace('{n}', String(listed.total ?? 0))) +
                                 (listed.latest !== '' ? ' · ' + T.versionsLatest + ' ' + listed.latest : '')),
+                              listed.githubRepo ? h('span', { className: S.dim }, 'GitHub: ' + listed.githubRepo) : null,
                               // 按包刷新：绕过服务端的 5 分钟缓存重新取这一个包的版本表。
                               h('button', {
                                 type: 'button',
@@ -4471,6 +4605,8 @@ window.__ModuleLoader__.load({
                               return h('div', { key: row.version, style: { display: 'flex', flexDirection: 'column', gap: '2px' } },
                                 h('div', { className: S.vrow + (isCurrent ? ' current' : '') },
                                 h('span', { className: S.vnum }, row.version),
+                                preBadge(row.version),
+                                row.source === 'github' ? h('span', { className: S.dim, title: listed.githubRepo || '' }, T.versionsGithubTag) : null,
                                 isCurrent ? h('span', { className: S.pivot }, T.versionsCurrent) : null,
                                 (Array.isArray(state?.settings?.ignoredVersions) && state.settings.ignoredVersions.includes(item.name + '@' + row.version))
                                   ? h('span', { className: S.pivot, title: T.versionIgnoredNote }, T.versionIgnored)
