@@ -4,16 +4,20 @@
  * 定时查询可更新的 DSH 插件 → 串行安装 → 借 hmr 服务就地换掉插件代码。全程不重启应用。
  *
  * 安全边界：
- *  - 只更新 registry 上的普通版本依赖；link: / file: / workspace: 一律跳过。
+ *  - registry 依赖查 npm dist-tags；GitHub Release 源覆盖配置映射的包与 `.tgz` file: 依赖；
+ *    link: / 目录 file: / workspace: 仍一律跳过。
  *  - 安装严格串行（同一 profile 并行 pnpm 会抢锁失败）。
  *  - 热生效只用公开契约 reconcileProfile + runExclusive；服务不在就降级为「已装好，等重启」。
  *  - 有子任务在跑时不换代码（换了会把它们全部中止）。
  *  - 每个定时回调和启动项都包在 try 里：开机项抛错会让整个桌面壳退出。
  */
-import { appendFileSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, cpSync, createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { Readable, Transform } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
+import { createGunzip } from 'node:zlib'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash } from 'node:crypto'
 
@@ -205,6 +209,8 @@ const LOG_FIELD_LABELS = {
     dailyAt: '每天时刻', everyHours: '每几小时', everyDays: '每几天',
     suppressHours: '失败抑制', maxPerCycle: '单轮上限', sessionIdleMinutes: '会话静默',
     historyRetentionDays: '更新记录保留', logRetentionDays: '运行日志保留', backupRetentionDays: '按包备份保留',
+    prereleaseNextTag: '预发布检查 next 标签', prereleaseAll: '预发布扫描全量版本',
+    githubReleaseCheck: 'GitHub Release 更新源', githubSources: 'GitHub 仓库映射',
   },
   en: {
     lang: 'display language', enabled: 'scheduled check', autoApply: 'auto-install',
@@ -215,6 +221,8 @@ const LOG_FIELD_LABELS = {
     everyDays: 'every N days', suppressHours: 'failure suppression', maxPerCycle: 'per-cycle cap',
     sessionIdleMinutes: 'session idle',
     historyRetentionDays: 'history retention', logRetentionDays: 'log retention', backupRetentionDays: 'backup retention',
+    prereleaseNextTag: 'prerelease next tag', prereleaseAll: 'prerelease full scan',
+    githubReleaseCheck: 'GitHub Release source', githubSources: 'GitHub repo mapping',
   },
 }
 
@@ -243,6 +251,15 @@ function makeLogTemplates(lang) {
     installTooNew: (name, target, readyAt) => (zh
       ? `安装 ${name}@${target} → 暂缓：这一版发布还不到 pnpm 的最小发布年龄${readyAt ? '，' + readyAt.slice(0, 16).replace('T', ' ') + ' UTC 之后可以装' : ''}`
       : `Installed ${name}@${target} → deferred: newer than pnpm's minimum release age${readyAt ? '; installable after ' + readyAt.slice(0, 16).replace('T', ' ') + ' UTC' : ''}`),
+    installPrecheckFailed: (name, why) => (zh
+      ? `安装 ${name} 预检未通过，未改动环境：${renderReason(why, lang)}`
+      : `Pre-install check failed for ${name}, nothing changed: ${renderReason(why, lang)}`),
+    githubTarballReady: (name, version, cached) => (zh
+      ? `${name} ${version} 的 GitHub 安装包已就绪（${cached ? '命中本地缓存' : '新下载并通过 SHA256 校验'}）`
+      : `${name} ${version} GitHub tarball ready (${cached ? 'cached' : 'downloaded and SHA256-verified'})`),
+    githubVersionsFailed: (name, msg) => (zh
+      ? `读取 ${name} 的 GitHub Release 列表失败：${msg}（仅影响版本列表补全）`
+      : `Could not list GitHub Releases for ${name}: ${msg} (version list merge skipped)`),
     hotApply: (state, reason) => (zh
       ? `就地生效 → ${status(state)}${reason ? '：' + reason : ''}`
       : `Hot apply → ${status(state)}${reason ? ': ' + reason : ''}`),
@@ -478,6 +495,36 @@ function makeReasonTemplates(lang) {
     lastSummary: (at, reason) => (zh ? `上一次：${at}；${reason}` : `Last run: ${at}; ${reason}`),
     stateBroken: () => (zh ? '没能完成，插件状态需要核对' : 'Did not finish; plugin state needs a check'),
     alreadyRunning: () => (zh ? '已经有一轮在跑' : 'A cycle is already running'),
+    githubNoAsset: (version) => (zh
+      ? `GitHub Release 的 ${version} 里没有可识别的 .tgz 安装包附件`
+      : `GitHub Release ${version} has no recognizable .tgz asset`),
+    githubNoSha: (assetName) => (zh
+      ? `附件 ${assetName} 在 Release 里没有 SHA256SUMS 摘要，也没有 digest 字段，拒绝无校验下载`
+      : `Asset ${assetName} has neither a SHA256SUMS entry nor a digest field; refusing unverified download`),
+    githubShaMismatch: (assetName, expected, actual) => (zh
+      ? `${assetName} 的 SHA256 校验不一致（期望 ${expected}…，实际 ${actual}…），已删除临时文件`
+      : `SHA256 mismatch for ${assetName} (expected ${expected}…, got ${actual}…); partial file removed`),
+    githubDownloadFailed: (assetName, detail) => (zh
+      ? `${assetName} 下载失败：${detail}`
+      : `Download failed for ${assetName}: ${detail}`),
+    githubNameMismatch: (got, want) => (zh
+      ? `tgz 内的包名是 ${got}，与目标 ${want} 不一致，拒绝安装`
+      : `Tarball package name is ${got}, expected ${want}; refusing to install`),
+    githubVersionMismatch: (got, want) => (zh
+      ? `tgz 内的版本是 ${got}，与目标 ${want} 不一致，拒绝安装`
+      : `Tarball version is ${got}, expected ${want}; refusing to install`),
+    githubManifestInvalid: (pkg) => (zh
+      ? `无法从 ${pkg} 的 tgz 里读出 package/package.json，拒绝安装`
+      : `Could not read package/package.json from ${pkg} tarball; refusing to install`),
+    githubSourceMismatch: (name) => (zh
+      ? `${name} 的 GitHub 来源无效或 tgz 已不存在`
+      : `GitHub source for ${name} is invalid or its tarball no longer exists`),
+    localTgzMissing: (name, spec) => (zh
+      ? `${name} 原版本的本地安装包已不存在（${spec}），拒绝用 npm 同名包替代恢复或回滚`
+      : `Original local tarball for ${name} no longer exists (${spec}); refusing to substitute an npm package`),
+    allPrecheckSkipped: (n, why) => (zh
+      ? `全部 ${n} 个待装项预检未通过，未改动环境（首个原因：${why}）`
+      : `All ${n} pending install(s) failed pre-checks; nothing changed (first: ${why})`),
   }
 }
 
@@ -717,6 +764,11 @@ const OVERRIDEABLE = [
   'fastFetch',
   // 版本级忽略：存 "pkg@version" 字符串，自动更新跳过这些版本，手动仍可切。
   'ignoredVersions',
+  // 预发布细化（都在 allowPrerelease 为 true 时才对普通包生效）：
+  // prereleaseNextTag 允许非官方包看 next 标签；prereleaseAll 扫描全量 versions 里的预发布。
+  'prereleaseNextTag', 'prereleaseAll',
+  // GitHub Release 更新源：为 file: tgz 包（按仓库声明推断或显式映射）查 GitHub Release 的 .tgz 附件。
+  'githubReleaseCheck', 'githubSources',
 ]
 
 /** 四种调度模式。minutes 是原来的「间隔 N 分钟」，其余照抄竞品。 */
@@ -869,6 +921,14 @@ function writeOverrides(patch) {
       if (text === '' || /^https?:\/\/[^\s]+$/iu.test(text)) next[key] = text
       continue
     }
+    // 仓库映射是对象，落到下面「只认布尔」的兜底会被静默丢掉。
+    if (key === 'githubSources') {
+      const cleaned = normalizeGithubSources(raw)
+      if (cleaned === null) continue
+      next[key] = cleaned
+      handled.add(key)
+      continue
+    }
     const bounds = NUMBER_BOUNDS[key]
     if (bounds !== undefined) {
       const value = typeof raw === 'number' ? raw : Number(raw)
@@ -976,6 +1036,15 @@ function settingsOf(config) {
     // 默认不装预发布。注意：走 next 标签的包（@deepseek-ai/dsh-*）是显式选择，
     // 不受这一条限制，否则 DSH 本体永远停在旧版本上。
     allowPrerelease: booleanSetting(config, 'allowPrerelease', false),
+    // 下面两项细化开关只在 allowPrerelease 为 true 时起作用：
+    // prereleaseNextTag 默认开——普通包挂出的 next 标签通常就是上游想让人试的预发布；
+    // prereleaseAll 默认关——全量扫 versions 能看到没挂 next 的预发布，但候选更多，按需打开。
+    prereleaseNextTag: booleanSetting(config, 'prereleaseNextTag', true),
+    prereleaseAll: booleanSetting(config, 'prereleaseAll', false),
+    // GitHub Release 更新源：githubReleaseCheck 控制「file: tgz 包按 repository 自动推断」，
+    // githubSources 是显式的「包名 → owner/repo」映射（配了映射的包总是启用，优先级最高）。
+    githubReleaseCheck: booleanSetting(config, 'githubReleaseCheck', true),
+    githubSources: normalizeGithubSources(config?.githubSources) ?? {},
     // 调度模式：intervalMinutes 只在 minutes 模式下生效，
     // 其余三种各有自己的参数，切模式不丢原来的值。
     lang: langOf(config),
@@ -1912,6 +1981,818 @@ async function publishedVersions(pkgName, registry, fresh = false) {
   return value
 }
 
+/* ── GitHub Release 更新源 / 预发布版本扩展 ──────────────────────────────
+ *
+ * 两类来源共用同一条「筛选 → 跳过原因 → 兼容性预检 → 失败抑制」流水线：
+ * - npm registry（默认）：行为与原来完全一致（只看 distTagFor 指向的 tag）。
+ *   allowPrerelease=true 且 prereleaseNextTag=true 时，额外检查 `next` tag；
+ *   prereleaseAll=true 时再扫描 registry 版本列表里的全部预发布版。
+ * - GitHub Release：仅对「显式 githubSources 映射」或「file:*.tgz 本地包」
+ *   （githubReleaseCheck=true 且包内 package.json 声明了 GitHub repository）开启。
+ *   候选按 tag_name 解析 semver、release 的 prerelease 标记过滤预发布，并按附件名挑出 .tgz。
+ *   下载必须拿到 SHA256（asset.digest 或 SHA256SUMS），核对 sha256 后再读包内
+ *   package.json 核对 name / version / engines.dsh，最后交给宿主 `dsh plugin add <tgz路径>`
+ *   安装。任何一步不过都不动 profile。
+ */
+const GITHUB_RELEASES_TTL_MS = 5 * 60 * 1000
+const GITHUB_API_TIMEOUT_MS = 20000
+const GITHUB_DOWNLOAD_TIMEOUT_MS = 300000
+const GITHUB_MAX_TARBALL_BYTES = 512 * 1024 * 1024
+const GITHUB_MAX_SUMS_BYTES = 2 * 1024 * 1024
+const githubReleasesCache = new Map()
+const githubManifestCache = new Map()
+
+function normalizeGithubRepo(raw) {
+  if (typeof raw !== 'string') return null
+  let text = raw.trim()
+  if (text === '') return null
+  text = text.replace(/^git\+/iu, '').replace(/^github:/iu, '')
+  const ssh = /^git@github\.com:([^/\s]+)\/([^/\s#?]+?)(?:\.git)?\/?$/iu.exec(text)
+  if (ssh) return ssh[1] + '/' + ssh[2]
+  text = text.replace(/^(?:https?:\/\/|git:\/\/|ssh:\/\/)github\.com\//iu, '')
+  // 允许粘贴仓库子页链接（/tree/...、/releases/...），只取前两段 owner/repo
+  const parts = text.split(/[/#?]/u).filter((part) => part !== '')
+  if (parts.length < 2) return null
+  const owner = parts[0]
+  const repo = parts[1].replace(/\.git$/iu, '')
+  if (!/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})?$/u.test(owner)) return null
+  if (!/^[A-Za-z0-9._-]{1,100}$/u.test(repo) || repo === '.' || repo === '..' || repo.startsWith('.')) return null
+  return owner + '/' + repo
+}
+
+function normalizeGithubSources(raw) {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const cleaned = {}
+  let count = 0
+  for (const [pkgName, repoRaw] of Object.entries(raw)) {
+    if (!NPM_NAME_RE.test(pkgName)) continue
+    const repo = normalizeGithubRepo(repoRaw)
+    if (repo === null) continue
+    cleaned[pkgName] = repo
+    count += 1
+    if (count >= 200) break
+  }
+  return cleaned
+}
+
+function githubToken() {
+  for (const key of ['DSH_AUPDATE_GITHUB_TOKEN', 'GITHUB_TOKEN', 'GH_TOKEN']) {
+    const value = process.env[key]
+    if (typeof value === 'string' && value.trim() !== '') return value.trim()
+  }
+  return ''
+}
+
+function githubHeaders(extra = {}) {
+  const token = githubToken()
+  return {
+    'user-agent': 'dsh-aupdate',
+    ...(token !== '' ? { authorization: 'Bearer ' + token } : {}),
+    ...extra,
+  }
+}
+
+async function githubFetchJson(url, accept = 'application/vnd.github+json', timeoutMs = GITHUB_API_TIMEOUT_MS) {
+  const response = await fetch(url, {
+    headers: githubHeaders({ accept }),
+    redirect: 'follow',
+    signal: AbortSignal.timeout(timeoutMs),
+  })
+  if (!response.ok) {
+    const detail = (await response.text().catch(() => '')).replace(/\s+/gu, ' ').slice(0, 120)
+    const error = new Error('GitHub HTTP ' + response.status + (detail !== '' ? ': ' + detail : ''))
+    error.status = response.status
+    throw error
+  }
+  return response.json()
+}
+
+async function githubReleases(repo, fresh = false) {
+  const key = repo.toLowerCase()
+  const cached = githubReleasesCache.get(key)
+  if (!fresh && cached !== undefined && Date.now() - cached.at < GITHUB_RELEASES_TTL_MS) return cached.value
+  try {
+    const raw = await githubFetchJson('https://api.github.com/repos/' + repo + '/releases?per_page=50')
+    const list = Array.isArray(raw) ? raw.filter((item) => item !== null && typeof item === 'object' && item.draft !== true) : []
+    githubReleasesCache.set(key, { at: Date.now(), value: list })
+    if (githubReleasesCache.size > 80) {
+      const oldest = githubReleasesCache.keys().next()
+      if (!oldest.done) githubReleasesCache.delete(oldest.value)
+    }
+    return list
+  } catch (error) {
+    if (error?.status === 404) {
+      // 仓库不存在或从没发过 Release：按「没有 Release」处理，不刷错误日志。
+      githubReleasesCache.set(key, { at: Date.now(), value: [] })
+      return []
+    }
+    throw error
+  }
+}
+
+function githubAssetApiUrl(repo, assetId) {
+  return 'https://api.github.com/repos/' + repo + '/releases/assets/' + encodeURIComponent(String(assetId))
+}
+
+async function fetchGithubAssetBuffer(repo, asset, maxBytes) {
+  if (typeof asset?.size === 'number' && asset.size > maxBytes) throw new Error('asset too large (' + asset.size + ' bytes)')
+  const urls = []
+  if (asset?.id !== undefined && asset?.id !== null) urls.push({ url: githubAssetApiUrl(repo, asset.id), api: true })
+  if (typeof asset?.browser_download_url === 'string' && asset.browser_download_url !== '') urls.push({ url: asset.browser_download_url, api: false })
+  let lastError = null
+  for (const item of urls) {
+    try {
+      const response = await fetch(item.url, {
+        headers: githubHeaders({ accept: item.api ? 'application/octet-stream' : 'application/octet-stream, */*' }),
+        redirect: 'follow',
+        signal: AbortSignal.timeout(GITHUB_API_TIMEOUT_MS),
+      })
+      if (!response.ok) throw new Error('HTTP ' + response.status)
+      const buf = Buffer.from(await response.arrayBuffer())
+      if (buf.length > maxBytes) throw new Error('downloaded bytes exceed cap ' + maxBytes)
+      return buf
+    } catch (error) {
+      lastError = error
+    }
+  }
+  throw lastError ?? new Error('asset has no download URL')
+}
+
+async function githubAssetExpectedSha256(repo, release, asset) {
+  if (typeof asset?.digest === 'string') {
+    const match = /^sha256:([0-9a-f]{64})$/iu.exec(asset.digest.trim())
+    if (match !== null) return match[1].toLowerCase()
+  }
+  const assets = Array.isArray(release?.assets) ? release.assets : []
+  const wantName = String(asset?.name ?? '').toLowerCase()
+  const sumsAssets = assets.filter((item) => {
+    if (typeof item?.name !== 'string') return false
+    const lower = item.name.toLowerCase()
+    return lower === wantName + '.sha256' || lower === wantName + '.sha256.txt' ||
+      /^(?:sha256sums(?:\.txt)?|checksums(?:-sha256)?(?:\.txt)?)$/iu.test(lower) ||
+      (/sha256/iu.test(lower) && !/\.(?:tgz|tar\.gz|zip)$/iu.test(lower))
+  })
+  for (const sumsAsset of sumsAssets) {
+    try {
+      const buf = await fetchGithubAssetBuffer(repo, sumsAsset, GITHUB_MAX_SUMS_BYTES)
+      const text = buf.toString('utf8').replace(/^\uFEFF/u, '')
+      for (const rawLine of text.split(/\r?\n/u)) {
+        const line = rawLine.trim()
+        if (line === '') continue
+        const match = /^([0-9a-fA-F]{64})[ \t]+\*?(.+)$/u.exec(line)
+        if (match === null) continue
+        const fileName = match[2].trim().replace(/^\.\//u, '').replace(/^[*]/u, '')
+        if (fileName.toLowerCase() === wantName) return match[1].toLowerCase()
+      }
+    } catch {}
+  }
+  return null
+}
+
+async function streamGithubAssetToFile(repo, asset, partPath, maxBytes) {
+  if (typeof asset?.size === 'number' && asset.size > maxBytes) throw new Error('asset too large (' + asset.size + ' bytes)')
+  const urls = []
+  if (asset?.id !== undefined && asset?.id !== null) urls.push({ url: githubAssetApiUrl(repo, asset.id), api: true })
+  if (typeof asset?.browser_download_url === 'string' && asset.browser_download_url !== '') urls.push({ url: asset.browser_download_url, api: false })
+  mkdirSync(dirname(partPath), { recursive: true })
+  let lastError = null
+  for (const item of urls) {
+    rmSync(partPath, { force: true })
+    try {
+      const response = await fetch(item.url, {
+        headers: githubHeaders({ accept: item.api ? 'application/octet-stream' : 'application/octet-stream, */*' }),
+        redirect: 'follow',
+        signal: AbortSignal.timeout(GITHUB_DOWNLOAD_TIMEOUT_MS),
+      })
+      if (!response.ok || response.body === null) throw new Error('HTTP ' + response.status)
+      let total = 0
+      const counter = new Transform({
+        transform(chunk, _enc, cb) {
+          total += chunk.length
+          if (total > maxBytes) {
+            cb(new Error('downloaded bytes exceed cap ' + maxBytes))
+            return
+          }
+          cb(null, chunk)
+        },
+      })
+      await pipeline(Readable.fromWeb(response.body), counter, createWriteStream(partPath, { flags: 'wx' }))
+      return total
+    } catch (error) {
+      lastError = error
+      rmSync(partPath, { force: true })
+    }
+  }
+  throw lastError ?? new Error('asset has no download URL')
+}
+
+function fileDepSpecFor(absolutePath) {
+  return 'file:' + String(absolutePath).replace(/\\/gu, '/')
+}
+
+function githubTarballsRoot() {
+  return join(dataHome(), 'aupdate-github-tarballs')
+}
+
+/** 清理不再被 profile 依赖引用的旧缓存 tgz；只清缓存目录，绝不碰 _vendor 或 profile 内的文件。 */
+function cleanGithubTarballCache(profileDir) {
+  try {
+    const dir = githubTarballsRoot()
+    if (!existsSync(dir)) return
+    const referenced = new Set()
+    const manifest = readJson(join(profileDir, 'package.json'))
+    const deps = manifest?.dependencies ?? {}
+    for (const spec of Object.values(deps)) {
+      if (typeof spec !== 'string' || !/^file:/iu.test(spec)) continue
+      const p = filePathFromSpec(profileDir, spec)
+      if (p !== null) referenced.add(resolve(p))
+    }
+    const now = Date.now()
+    for (const entry of readdirSync(dir)) {
+      if (!/\.tgz$/iu.test(entry) && !/\.partial$/iu.test(entry)) continue
+      const full = join(dir, entry)
+      if (referenced.has(resolve(full))) continue
+      try {
+        const stat = statSync(full)
+        const age = now - stat.mtimeMs
+        if (/\.partial$/iu.test(entry) && age > 60 * 60 * 1000) rmSync(full, { force: true })
+        else if (/\.tgz$/iu.test(entry) && age > 7 * 24 * 60 * 60 * 1000) {
+          rmSync(full, { force: true })
+          rmSync(full + '.manifest.json', { force: true })
+        }
+      } catch {}
+    }
+    // 顺手清掉源 tgz 已不在的孤儿 manifest 缓存文件。
+    for (const entry of readdirSync(dir)) {
+      if (!/\.tgz\.manifest\.json$/iu.test(entry)) continue
+      const full = join(dir, entry)
+      if (!existsSync(full.replace(/\.manifest\.json$/iu, ''))) {
+        try { rmSync(full, { force: true }) } catch {}
+      }
+    }
+  } catch {}
+}
+
+const TAR_MANIFEST_MAX_BYTES = 8 * 1024 * 1024
+
+/**
+ * 从 npm 打包的 .tgz 里流式读出 package/package.json。
+ * - 非目标文件的数据块直接丢弃（不 concat），否则排在 package.json 前面的大二进制
+ *   会让 Buffer.concat 反复拷贝整段缓冲，把一个 40MB 的包拖到七八秒。
+ * - 同一份已落盘文件按 (size, mtimeMs) 落一份 .manifest.json 旁车缓存，
+ *   校验过的缓存命中时不用再解压一遍整个 tgz。
+ */
+async function readTarPackageManifest(tgzPath) {
+  try {
+    const stat = statSync(tgzPath)
+    const sidecar = readJson(tgzPath + '.manifest.json')
+    if (isPlainObject(sidecar) && sidecar.size === stat.size && sidecar.mtimeMs === stat.mtimeMs && isPlainObject(sidecar.manifest)) {
+      return sidecar.manifest
+    }
+  } catch {}
+  const fileStream = createReadStream(tgzPath)
+  const gunzip = createGunzip()
+  const chunks = []
+  let available = 0
+  let longName = null
+  let paxPath = null
+  const it = gunzip[Symbol.asyncIterator]()
+  const pump = async () => {
+    const { value, done } = await it.next()
+    if (done || value === undefined || value === null || value.length === 0) return done === false
+    chunks.push(value)
+    available += value.length
+    return true
+  }
+  const takeSmall = async (n) => {
+    while (available < n) {
+      if (!(await pump())) return null
+    }
+    const out = Buffer.alloc(n)
+    let copied = 0
+    while (copied < n) {
+      const head = chunks[0]
+      const need = n - copied
+      if (head.length <= need) {
+        head.copy(out, copied)
+        copied += head.length
+        chunks.shift()
+      } else {
+        head.copy(out, copied, 0, need)
+        chunks[0] = head.subarray(need)
+        copied += need
+      }
+    }
+    available -= n
+    return out
+  }
+  const skipBytes = async (n) => {
+    let left = n
+    while (left > 0) {
+      while (available === 0) {
+        if (!(await pump())) return false
+      }
+      const head = chunks[0]
+      if (head.length <= left) {
+        left -= head.length
+        chunks.shift()
+        available -= head.length
+      } else {
+        chunks[0] = head.subarray(left)
+        available -= left
+        left = 0
+      }
+    }
+    return true
+  }
+  try {
+    fileStream.pipe(gunzip)
+    for (let entries = 0; entries < 500000; entries += 1) {
+      const header = await takeSmall(512)
+      if (header === null) return null
+      let allZero = true
+      for (let i = 0; i < 512; i += 1) {
+        if (header[i] !== 0) { allZero = false; break }
+      }
+      if (allZero) return null
+      const size = Number.parseInt(header.subarray(124, 136).toString('ascii').replace(/\0/gu, '').trim() || '0', 8)
+      if (!Number.isSafeInteger(size) || size < 0) return null
+      const padded = Math.ceil(size / 512) * 512
+      const type = header[156]
+      let entryName = header.subarray(0, 100).toString('utf8').replace(/\0[\s\S]*$/u, '')
+      const prefix = header.subarray(345, 500).toString('utf8').replace(/\0[\s\S]*$/u, '')
+      if (prefix !== '') entryName = prefix + '/' + entryName
+
+      if (type === 76 || type === 120 || type === 103) {
+        if (size > TAR_MANIFEST_MAX_BYTES) {
+          if (!(await skipBytes(padded))) return null
+          continue
+        }
+        const data = await takeSmall(size)
+        if (data === null || !(await skipBytes(padded - size))) return null
+        if (type === 76) { // 'L': GNU 长文件名
+          longName = data.toString('utf8').replace(/\0[\s\S]*$/u, '')
+          continue
+        }
+        if (type === 120) { // 'x': PAX 扩展头
+          const text = data.toString('utf8')
+          let pos = 0
+          while (pos < text.length) {
+            const sp = text.indexOf(' ', pos)
+            if (sp < 0) break
+            const len = Number.parseInt(text.slice(pos, sp), 10)
+            if (!Number.isFinite(len) || len <= 0 || pos + len > text.length) break
+            const record = text.slice(sp + 1, pos + len)
+            if (record.startsWith('path=')) paxPath = record.slice(5).replace(/\n$/u, '')
+            pos += len
+          }
+        }
+        continue
+      }
+
+      const effective = (paxPath ?? longName ?? entryName).replace(/^(?:\.\/)+/u, '')
+      longName = null
+      paxPath = null
+      if ((type === 0 || type === 48) && effective === 'package/package.json') {
+        if (size > TAR_MANIFEST_MAX_BYTES) return null
+        const data = await takeSmall(size)
+        if (data === null) return null
+        let parsed = null
+        try { parsed = JSON.parse(data.toString('utf8')) } catch { return null }
+        if (!isPlainObject(parsed)) return null
+        try {
+          const stat = statSync(tgzPath)
+          writeFileSync(tgzPath + '.manifest.json', JSON.stringify({ size: stat.size, mtimeMs: stat.mtimeMs, manifest: parsed }), 'utf8')
+        } catch {}
+        return parsed
+      }
+      if (!(await skipBytes(padded))) return null
+    }
+    return null
+  } catch {
+    return null
+  } finally {
+    gunzip.destroy()
+    fileStream.destroy()
+  }
+}
+
+async function verifyTarballManifest(tgzPath, pkgName, version, settings) {
+  const manifest = await readTarPackageManifest(tgzPath)
+  if (!isPlainObject(manifest)) return { ok: false, reason: { code: 'githubManifestInvalid', args: [pkgName] } }
+  if (manifest.name !== pkgName) return { ok: false, reason: { code: 'githubNameMismatch', args: [String(manifest.name), pkgName] } }
+  if (manifest.version !== version) return { ok: false, reason: { code: 'githubVersionMismatch', args: [String(manifest.version), version] } }
+  if (settings?.compatCheck !== false) {
+    const need = dshRequirementOf(manifest)
+    const dsh = dshVersion()
+    if (need !== null && dsh !== null && !dshRequirementOk(need, dsh)) {
+      return { ok: false, reason: { code: 'compatBlocked', args: [version, need.range, dsh] } }
+    }
+  }
+  return { ok: true, manifest }
+}
+
+function githubAssetFromInfo(gh) {
+  return {
+    id: gh.assetId,
+    name: gh.assetName,
+    size: gh.size,
+    browser_download_url: gh.browserUrl,
+    digest: gh.digest,
+  }
+}
+
+/** 下载 → SHA256 校验 → tgz 内 package.json 校验 → 返回可用于 `dsh plugin add` 的 file: spec。 */
+async function prepareGithubTarball(update, settings, profileDir) {
+  const gh = update?.github
+  const pkgName = update?.name
+  const version = update?.target
+  const repo = normalizeGithubRepo(gh?.repo)
+  if (repo === null || !NPM_NAME_RE.test(pkgName) || typeof gh?.assetName !== 'string' || gh.assetName === '') {
+    return { ok: false, reason: { code: 'githubSourceMismatch', args: [pkgName] } }
+  }
+  let expectedSha = ''
+  const digestMatch = typeof gh.digest === 'string' ? /^sha256:([0-9a-f]{64})$/iu.exec(gh.digest.trim()) : null
+  if (digestMatch !== null) expectedSha = digestMatch[1].toLowerCase()
+  else {
+    let release = null
+    try {
+      const releases = await githubReleases(repo, false)
+      release = releases.find((item) => item?.tag_name === gh.releaseTag) ?? null
+    } catch {}
+    expectedSha = release !== null ? (await githubAssetExpectedSha256(repo, release, githubAssetFromInfo(gh))) ?? '' : ''
+  }
+  if (expectedSha === '') return { ok: false, reason: { code: 'githubNoSha', args: [gh.assetName] } }
+
+  const safePkg = pkgName.replace(/^@/u, '').replace(/[\\/]/gu, '-')
+  const targetPath = join(githubTarballsRoot(), `${safePkg}-${version}.tgz`)
+  const partPath = targetPath + '.partial'
+  const asset = githubAssetFromInfo(gh)
+  const maxBytes = GITHUB_MAX_TARBALL_BYTES
+
+  const useCached = async () => {
+    if (!existsSync(targetPath)) return null
+    try {
+      const actual = sha256File(targetPath)
+      if (actual !== expectedSha) return null
+    } catch { return null }
+    const check = await verifyTarballManifest(targetPath, pkgName, version, settings)
+    if (!check.ok) return { invalidManifest: true, check }
+    return { ok: true, path: targetPath, depSpec: fileDepSpecFor(targetPath), cached: true }
+  }
+
+  const cached = await useCached()
+  if (cached !== null && cached.ok === true) {
+    cleanGithubTarballCache(profileDir)
+    return cached
+  }
+  // 缓存里的文件校验不过（例如上游换过同名附件）：删掉重下一份新的。
+  if (cached !== null && cached.invalidManifest === true) {
+    const precheck = cached.check.reason
+    // engines.dsh 不兼容不是缓存损坏，直接报预检拒绝，不重下。
+    if (precheck?.code === 'compatBlocked') return { ok: false, reason: precheck }
+    rmSync(targetPath, { force: true })
+  }
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      rmSync(partPath, { force: true })
+      await streamGithubAssetToFile(repo, asset, partPath, maxBytes)
+      if (typeof gh.size === 'number' && gh.size > 0 && statSync(partPath).size !== gh.size) {
+        throw new Error(`downloaded size mismatch (${statSync(partPath).size} != ${gh.size})`)
+      }
+      const actual = sha256File(partPath)
+      if (actual !== expectedSha) {
+        rmSync(partPath, { force: true })
+        return { ok: false, reason: { code: 'githubShaMismatch', args: [gh.assetName, expectedSha.slice(0, 12), actual.slice(0, 12)] } }
+      }
+      rmSync(targetPath, { force: true })
+      renameSync(partPath, targetPath)
+      const check = await verifyTarballManifest(targetPath, pkgName, version, settings)
+      if (!check.ok) return { ok: false, reason: check.reason }
+      cleanGithubTarballCache(profileDir)
+      return { ok: true, path: targetPath, depSpec: fileDepSpecFor(targetPath), cached: false }
+    } catch (error) {
+      rmSync(partPath, { force: true })
+      if (attempt === 1) {
+        return { ok: false, reason: { code: 'githubDownloadFailed', args: [gh.assetName, oneLine(error?.message ?? error, 160)] } }
+      }
+    }
+  }
+  return { ok: false, reason: { code: 'githubDownloadFailed', args: [gh.assetName, 'unknown'] } }
+}
+
+/** 挑出与目标包名/版本最匹配的 .tgz 附件；多个候选无法明确区分时不瞎猜，返回 null。 */
+function pickGithubAsset(release, pkgName, version) {
+  const assets = Array.isArray(release?.assets) ? release.assets : []
+  const candidates = assets.filter((item) =>
+    typeof item?.name === 'string' &&
+    /\.(?:tgz|tar\.gz)$/iu.test(item.name) &&
+    !/(?:sha256|checksums?)/iu.test(item.name),
+  )
+  if (candidates.length === 0) return null
+  const pkgBase = (pkgName.includes('/') ? pkgName.split('/')[1] : pkgName).toLowerCase()
+  const shortBase = pkgBase.replace(/^dsh-/iu, '')
+  const versionLower = String(version).toLowerCase()
+  const scored = candidates.map((item) => {
+    const lower = item.name.toLowerCase()
+    const stem = lower.replace(/\.(?:tgz|tar\.gz)$/iu, '')
+    let score = 0
+    if (stem === pkgBase || stem === pkgBase + '-' + versionLower || stem === pkgBase + '-v' + versionLower) score += 1000
+    if (stem.includes(pkgBase)) score += 400
+    else if (shortBase.length >= 4 && (stem === shortBase || stem.includes('-' + shortBase))) score += 200
+    if (versionLower !== '' && lower.includes(versionLower)) score += 100
+    return { item, score }
+  })
+  scored.sort((a, b) => b.score - a.score || a.item.name.localeCompare(b.item.name))
+  if (scored[0].score <= 0 && candidates.length > 1) return null
+  if (scored.length > 1 && scored[0].score === scored[1].score && scored[0].score < 1000) return null
+  return scored[0].item
+}
+
+/** 本地 file: tgz 包或显式 githubSources 映射的包 → 对应的 GitHub 仓库来源。 */
+function githubSourceForPackage(profileDir, pkgName, settings, spec = null) {
+  const explicit = normalizeGithubRepo(settings?.githubSources?.[pkgName])
+  if (explicit !== null) return { repo: explicit, explicit: true }
+  if (settings?.githubReleaseCheck !== true) return null
+  const depSpec = typeof spec === 'string' ? spec : profileDependencySpec(profileDir, pkgName)
+  if (!isTgzSpec(depSpec)) return null
+  try {
+    const manifest = readJson(join(profileDir, 'node_modules', ...pkgName.split('/'), 'package.json'))
+    if (!isPlainObject(manifest)) return null
+    const candidates = [
+      typeof manifest.repository === 'string' ? manifest.repository : manifest.repository?.url,
+      typeof manifest.homepage === 'string' ? manifest.homepage : '',
+      typeof manifest.bugs?.url === 'string' ? manifest.bugs.url : '',
+    ]
+    for (const raw of candidates) {
+      if (typeof raw !== 'string' || !/github\.com[:/]/iu.test(raw) && !/^git@github\.com:/iu.test(raw)) continue
+      const repo = normalizeGithubRepo(raw)
+      if (repo !== null) return { repo, explicit: false }
+    }
+  } catch {}
+  return null
+}
+
+async function githubManifestAtTag(repo, tag, pkgName) {
+  const key = repo.toLowerCase() + '|' + tag + '|' + pkgName
+  const hit = githubManifestCache.get(key)
+  if (hit !== undefined && Date.now() - hit.at < GITHUB_RELEASES_TTL_MS) return hit.value
+  let manifest = null
+  try {
+    const data = await githubFetchJson(
+      'https://api.github.com/repos/' + repo + '/contents/package.json?ref=' + encodeURIComponent(tag),
+      'application/vnd.github.raw+json',
+    )
+    const parsed = typeof data === 'string' ? JSON.parse(data) : data
+    if (isPlainObject(parsed)) manifest = parsed
+  } catch {}
+  githubManifestCache.set(key, { at: Date.now(), value: manifest })
+  if (githubManifestCache.size > 200) {
+    const oldest = githubManifestCache.keys().next()
+    if (!oldest.done) githubManifestCache.delete(oldest.value)
+  }
+  return manifest
+}
+
+async function githubCompatOf(repo, releaseTag, pkgName) {
+  const manifest = await githubManifestAtTag(repo, releaseTag, pkgName)
+  if (manifest === null || manifest.name !== pkgName) return null
+  const need = dshRequirementOf(manifest)
+  const dsh = dshVersion()
+  if (need === null || dsh === null) return null
+  return { ok: dshRequirementOk(need, dsh), range: need.range, from: need.from, dsh }
+}
+
+/** 单候选统一过筛：忽略版本 → semver 升级判定 → 兼容性预检 → 失败抑制。 */
+async function screenVersionCandidate(pkgName, current, cand, tagForVerdict, settings, compatFn) {
+  if (settings.ignoredVersions.includes(pkgName + '@' + cand.version)) {
+    return { status: 'skip', target: cand.version, why: { code: 'versionIgnored', args: [cand.version] } }
+  }
+  const verdict = upgradeVerdict(cand.version, current, tagForVerdict, settings)
+  if (!verdict.ok) {
+    if (verdict.code === 'latest') return { status: 'latest', target: cand.version }
+    return { status: 'skip', target: cand.version, why: verdict.why }
+  }
+  if (settings.compatCheck) {
+    const compat = await compatFn(cand)
+    if (compat !== null && !compat.ok) {
+      return {
+        status: 'skip',
+        target: cand.version,
+        compat,
+        why: { code: 'compatBlocked', args: [cand.version, compat.range, compat.dsh] },
+      }
+    }
+  }
+  const until = suppressedUntil(pkgName, cand.version, settings, new Date())
+  if (until !== null) {
+    return {
+      status: 'skip',
+      target: cand.version,
+      why: { code: 'suppressed', args: [until.toISOString().slice(0, 16).replace('T', ' ')] },
+    }
+  }
+  return { status: 'ok', target: cand.version }
+}
+
+async function npmDependencyCandidate(dep, current, settings, fresh, collectors) {
+  const tags = await registryTags(dep.name, tagsBaseOf(settings.registry))
+  const lag = await mirrorLagOf(dep.name, settings.registry, tags)
+  if (lag !== null) {
+    collectors.lagged.push({ name: dep.name, installed: current, ...lag })
+    writeLog('mirrorLag', [dep.name, lag.upstream, lag.mirror])
+  }
+  const tag = distTagFor(dep.name)
+  const primary = typeof tags[tag] === 'string' ? tags[tag] : null
+  if (current === null && primary !== null) return { name: dep.name, current, why: { code: 'noInstalled' } }
+
+  const rawCands = []
+  if (primary !== null) rawCands.push({ version: primary, tag, isPre: false })
+  if (settings.allowPrerelease && settings.prereleaseNextTag && tag !== 'next' && typeof tags.next === 'string' && tags.next !== '') {
+    const nextVer = tags.next
+    const pre = parseVersion(nextVer)?.pre.length > 0
+    if (nextVer !== primary && (pre || (primary !== null && compareVersions(nextVer, primary) > 0))) {
+      rawCands.push({ version: nextVer, tag: 'next', isPre: pre })
+    }
+  }
+  if (settings.allowPrerelease && settings.prereleaseAll) {
+    try {
+      const listed = await publishedVersions(dep.name, settings.registry, fresh)
+      for (const row of listed.versions ?? []) {
+        if (typeof row?.version !== 'string') continue
+        if (parseVersion(row.version)?.pre.length > 0) rawCands.push({ version: row.version, tag: 'prerelease', isPre: true })
+      }
+    } catch {
+      // 全量列表拉不到（比如部分镜像 packument 太慢）：退回已拿到的 tag 候选，不让整轮失败。
+    }
+  }
+  if (rawCands.length === 0) return { name: dep.name, current, why: { code: 'noTag', args: [tag] } }
+
+  const dedup = new Map()
+  for (const cand of rawCands) {
+    if (!dedup.has(cand.version)) dedup.set(cand.version, cand)
+  }
+  const ordered = [...dedup.values()].sort((a, b) => compareVersions(b.version, a.version))
+  let firstSkip = null
+  let blockedPushed = false
+  for (const cand of ordered) {
+    const screen = await screenVersionCandidate(dep.name, current, cand, cand.tag, settings, (c) => compatOf(dep.name, c.version, settings.registry))
+    if (screen.status === 'ok') {
+      return { name: dep.name, current, target: cand.version, tag: cand.tag, fromSpec: dep.spec ?? '' }
+    }
+    if (screen.status === 'skip') {
+      if (screen.compat !== undefined && !blockedPushed) {
+        blockedPushed = true
+        collectors.blocked.push({ name: dep.name, target: screen.target, need: screen.compat.range, dsh: screen.compat.dsh, from: screen.compat.from })
+        writeLog('compatBlocked', [dep.name, screen.target, screen.compat.range, screen.compat.dsh])
+      }
+      if (firstSkip === null) firstSkip = { target: screen.target, why: screen.why }
+    }
+  }
+  if (firstSkip !== null) return { name: dep.name, current, target: firstSkip.target, why: firstSkip.why }
+  return null
+}
+
+async function githubDependencyCandidate(dep, current, source, settings, fresh, collectors) {
+  const releases = await githubReleases(source.repo, fresh)
+  const candidates = []
+  let missingAssetVersion = null
+  let prereleaseNewer = false
+  for (const release of releases) {
+    const version = normalizeVersionLabel(release?.tag_name)
+    if (version === null) continue
+    const parsed = parseVersion(version)
+    const isPre = release.prerelease === true || (parsed !== null && parsed.pre.length > 0)
+    if (current !== null && compareVersions(version, current) <= 0) continue
+    if (isPre && !settings.allowPrerelease) {
+      prereleaseNewer = true
+      continue
+    }
+    const asset = pickGithubAsset(release, dep.name, version)
+    if (asset === null) {
+      if (missingAssetVersion === null || compareVersions(version, missingAssetVersion) > 0) missingAssetVersion = version
+      continue
+    }
+    candidates.push({
+      version,
+      releaseTag: String(release.tag_name ?? ''),
+      release,
+      asset,
+      tag: isPre ? 'github-pre' : 'github',
+      isPre,
+    })
+  }
+  candidates.sort((a, b) => compareVersions(b.version, a.version))
+  if (candidates.length === 0) {
+    if (current === null) return { name: dep.name, current, why: { code: 'noInstalled' } }
+    if (prereleaseNewer) return { name: dep.name, current, why: { code: 'prerelease' } }
+    if (missingAssetVersion !== null) {
+      return { name: dep.name, current, target: missingAssetVersion, why: { code: 'githubNoAsset', args: [missingAssetVersion] } }
+    }
+    return null
+  }
+  let firstSkip = null
+  let blockedPushed = false
+  for (const cand of candidates) {
+    const screen = await screenVersionCandidate(dep.name, current, cand, cand.tag, settings, (c) => githubCompatOf(source.repo, c.releaseTag, dep.name))
+    if (screen.status === 'ok') {
+      return {
+        name: dep.name,
+        current,
+        target: cand.version,
+        tag: 'github',
+        source: 'github',
+        fromSpec: dep.spec ?? '',
+        github: {
+          repo: source.repo,
+          releaseTag: cand.releaseTag,
+          assetId: cand.asset.id,
+          assetName: cand.asset.name,
+          size: typeof cand.asset.size === 'number' ? cand.asset.size : 0,
+          browserUrl: typeof cand.asset.browser_download_url === 'string' ? cand.asset.browser_download_url : '',
+          digest: typeof cand.asset.digest === 'string' ? cand.asset.digest : '',
+        },
+      }
+    }
+    if (screen.status === 'skip') {
+      if (screen.compat !== undefined && !blockedPushed) {
+        blockedPushed = true
+        collectors.blocked.push({ name: dep.name, target: screen.target, need: screen.compat.range, dsh: screen.compat.dsh, from: screen.compat.from })
+        writeLog('compatBlocked', [dep.name, screen.target, screen.compat.range, screen.compat.dsh])
+      }
+      if (firstSkip === null) firstSkip = { target: screen.target, why: screen.why }
+    }
+  }
+  if (firstSkip !== null) return { name: dep.name, current, target: firstSkip.target, why: firstSkip.why }
+  return null
+}
+
+async function scanDependencyCandidate(profileDir, dep, settings, fresh, collectors) {
+  const current = installedVersion(profileDir, dep.name, dep.spec)
+  const ghSource = githubSourceForPackage(profileDir, dep.name, settings, dep.spec)
+  try {
+    if (dep.kind === 'file') {
+      if (ghSource === null) return null
+      return await githubDependencyCandidate(dep, current, ghSource, settings, fresh, collectors)
+    }
+    if (ghSource !== null && ghSource.explicit === true) {
+      const [npmRes, ghRes] = await Promise.all([
+        npmDependencyCandidate(dep, current, settings, fresh, collectors),
+        githubDependencyCandidate(dep, current, ghSource, settings, fresh, collectors).catch((error) => ({
+          name: dep.name, current, why: { code: 'lookupFailed', args: [oneLine(error?.message ?? error, 120)] },
+        })),
+      ])
+      const npmIsUpdate = npmRes !== null && npmRes.why === undefined
+      const ghIsUpdate = ghRes !== null && ghRes.why === undefined
+      if (npmIsUpdate && ghIsUpdate) return compareVersions(npmRes.target, ghRes.target) >= 0 ? npmRes : ghRes
+      if (ghIsUpdate) return ghRes
+      if (npmIsUpdate) return npmRes
+      return npmRes ?? ghRes
+    }
+    return await npmDependencyCandidate(dep, current, settings, fresh, collectors)
+  } catch (error) {
+    return { name: dep.name, current, why: { code: 'lookupFailed', args: [oneLine(error?.message ?? error, 120)] } }
+  }
+}
+
+/** 手动切版本 / 版本列表：找出该包在 GitHub 上对应指定版本的 Release 附件（仅 file: tgz 或显式映射时启用）。 */
+async function resolveGithubTargetByVersion(profileDir, pkgName, version, settings, manual = false) {
+  const depSpec = profileDependencySpec(profileDir, pkgName)
+  if (!isTgzSpec(depSpec) && normalizeGithubRepo(settings?.githubSources?.[pkgName]) === null) return null
+  // 手动在版本列表里点「切换」时，用户已经明确指定了这个 GitHub 版本，不受自动检查总开关限制。
+  const source = githubSourceForPackage(profileDir, pkgName, manual ? { ...settings, githubReleaseCheck: true } : settings, depSpec)
+  if (source === null) return null
+  const releases = await githubReleases(source.repo, false)
+  for (const release of releases) {
+    if (normalizeVersionLabel(release?.tag_name) !== version) continue
+    const asset = pickGithubAsset(release, pkgName, version)
+    if (asset === null) continue
+    return {
+      repo: source.repo,
+      releaseTag: String(release.tag_name ?? ''),
+      assetId: asset.id,
+      assetName: asset.name,
+      size: typeof asset.size === 'number' ? asset.size : 0,
+      browserUrl: typeof asset.browser_download_url === 'string' ? asset.browser_download_url : '',
+      digest: typeof asset.digest === 'string' ? asset.digest : '',
+    }
+  }
+  return null
+}
+
+/** 本地 tgz 依赖对应的 plugin add 参数（pkg@file:...tgz）；不可用则返回 ''。 */
+function localTgzInstallArg(profileDir, spec, pkgName) {
+  if (typeof spec !== 'string' || !isTgzSpec(spec)) return ''
+  return localSpecUsable(profileDir, spec) ? pkgName + '@' + spec : ''
+}
+
+function normalizeVersionLabel(raw) {
+  if (typeof raw !== 'string') return null
+  const text = raw.trim().replace(/^v/iu, '')
+  return parseVersion(text) !== null ? text : null
+}
+
 /** 正在切版本时挡住定时轮次，反过来也一样：pnpm 是按 profile 上一把锁的。 */
 let switching = null
 
@@ -1922,17 +2803,14 @@ let switching = null
  * 调度、抑制和单轮上限。兼容性预检在这里同样生效：宿主的闸门要等 bundle 卸下
  * 之后才拒绝，切到装不上的版本会留下一个半装的样子。
  */
-async function switchVersion(ctxRef, pkgName, version) {
+async function switchVersion(ctxRef, pkgName, version, options = {}) {
   if (switching !== null || running !== null || repairing !== null) return { ok: false, reason: { code: 'runBusy' } }
   const settings = settingsOf(ctxRef.config)
   const profileDir = profileDirOf(ctxRef.ctx)
   const profileName = basename(profileDir)
   const current = installedVersion(profileDir, pkgName, null)
   if (current === version) return { ok: true, unchanged: true, from: current, to: version, detail: '' }
-  const compat = await compatOf(pkgName, version, settings.registry)
-  if (compat !== null && !compat.ok) {
-    return { ok: false, from: current, to: version, reason: { code: 'compatBlocked', args: [version, compat.range, compat.dsh] } }
-  }
+  const fromSpec = profileDependencySpec(profileDir, pkgName)
   // 之前在这台宿主上试过、换代码失败过的版本：直接拒绝，别让用户再点一次同样的坑。
   const known = badVersionOf(pkgName, version)
   if (known !== null) {
@@ -1943,6 +2821,29 @@ async function switchVersion(ctxRef, pkgName, version) {
       reason: { code: 'knownBadVersion', args: [version, oneLine(known.detail ?? '', 160)] },
     }
   }
+  // GitHub Release 源（本地 file: tgz 或显式 githubSources 映射）：下载校验通过后再安装。
+  let installSpecOverride = ''
+  let ghPrepared = null
+  const manualSwitch = options?.manual === true
+  if (settings.githubReleaseCheck === true || manualSwitch || normalizeGithubRepo(settings?.githubSources?.[pkgName]) !== null) {
+    let ghTarget = null
+    try {
+      ghTarget = await resolveGithubTargetByVersion(profileDir, pkgName, version, settings, manualSwitch)
+    } catch (error) {
+      return { ok: false, from: current, to: version, reason: { code: 'githubDownloadFailed', args: [version, oneLine(error?.message ?? error, 160)] } }
+    }
+    if (ghTarget !== null) {
+      ghPrepared = await prepareGithubTarball({ name: pkgName, target: version, github: ghTarget }, settings, profileDir)
+      if (!ghPrepared.ok) return { ok: false, from: current, to: version, reason: ghPrepared.reason }
+      installSpecOverride = pkgName + '@' + ghPrepared.depSpec
+    }
+  }
+  if (ghPrepared === null) {
+    const compat = await compatOf(pkgName, version, settings.registry)
+    if (compat !== null && !compat.ok) {
+      return { ok: false, from: current, to: version, reason: { code: 'compatBlocked', args: [version, compat.range, compat.dsh] } }
+    }
+  }
   const runner = cliRunner()
   if (runner === null) return { ok: false, from: current, to: version, reason: { code: 'noCli' } }
   const lock = takeProfileLock(profileDir, new Date())
@@ -1950,7 +2851,7 @@ async function switchVersion(ctxRef, pkgName, version) {
   switching = { name: pkgName, version }
   try {
     writeLog('switching', [pkgName, current ?? '?', version])
-    const outcome = await installOne(runner, profileName, profileDir, pkgName, version, settings.registry)
+    const outcome = await installOne(runner, profileName, profileDir, pkgName, version, settings.registry, settings, installSpecOverride)
     if (!outcome.ok) return { ok: false, from: current, to: version, detail: outcome.detail ?? '' }
     clearFailure(pkgName, version)
     appendHistory({
@@ -1958,8 +2859,9 @@ async function switchVersion(ctxRef, pkgName, version) {
       name: pkgName,
       from: current ?? '',
       to: version,
-      tag: '',
+      tag: installSpecOverride !== '' ? 'github' : '',
       profile: profileName,
+      fromSpec: fromSpec || undefined,
       rolledBack: false,
     })
     // 切完就地换代码：和回滚同一条路径（requiredBefore 传空），不重启就能用上。
@@ -1986,7 +2888,10 @@ async function switchVersion(ctxRef, pkgName, version) {
     if (applyFailed) {
       writeLog('switchApplyFailed', [pkgName, version, current ?? '?', reload.reason ?? ''])
       if (current !== null && current !== version) {
-        const back = await restorePackage(runner, profileName, profileDir, pkgName, current, settings.registry)
+        const backSpec = localTgzInstallArg(profileDir, fromSpec, pkgName)
+        const back = isTgzSpec(fromSpec) && backSpec === ''
+          ? { ok: false, detail: renderReason({ code: 'localTgzMissing', args: [pkgName, fromSpec] }, settings.lang) }
+          : await restorePackage(runner, profileName, profileDir, pkgName, current, settings.registry, backSpec !== '' ? backSpec : undefined)
         if (back.ok) {
           // 历史里记一条回退，别让「更新记录」显示成成功切换。
           appendHistory({
@@ -2041,7 +2946,36 @@ function readJson(file) {
   }
 }
 
-/** 要被检查的依赖：dependencies 里非 link/file 的那些。 */
+function isTgzSpec(spec) {
+  if (typeof spec !== 'string' || !/^file:/iu.test(spec)) return false
+  return /\.(?:tgz|tar\.gz)$/iu.test(spec.replace(/^file:/iu, '').trim())
+}
+
+/** 把 file:xxx.tgz 解析成绝对路径（兼容 file:C:/...、file:./a.tgz、file:///C:/...）。 */
+function filePathFromSpec(profileDir, spec) {
+  if (typeof spec !== 'string') return ''
+  let text = spec.replace(/^file:/iu, '').trim()
+  if (text === '') return ''
+  if (/^\/\/+[A-Za-z]:\//u.test(text)) text = text.replace(/^\/+/u, '')
+  try { text = decodeURIComponent(text) } catch {}
+  return isAbsolute(text) ? text : resolve(profileDir, text)
+}
+
+/** profile package.json 里该包当前写的依赖 spec（回滚/救回时按原 spec 装，避免把 file: 覆盖成 npm 版本号）。 */
+function profileDependencySpec(profileDir, pkgName) {
+  const manifest = readJson(join(profileDir, 'package.json'))
+  const spec = manifest?.dependencies?.[pkgName]
+  return typeof spec === 'string' ? spec : ''
+}
+
+function localSpecUsable(profileDir, spec) {
+  if (typeof spec !== 'string' || spec === '') return false
+  if (!/^(?:file|link):/iu.test(spec)) return false
+  if (isTgzSpec(spec)) return existsSync(filePathFromSpec(profileDir, spec))
+  return true
+}
+
+/** 要被检查的依赖：registry 依赖 + .tgz 形式的 file: 依赖（GitHub Release 源只处理这类 file:）。 */
 function dependencyList(profileDir, exclude) {
   const manifest = readJson(join(profileDir, 'package.json'))
   const deps = manifest?.dependencies
@@ -2050,9 +2984,10 @@ function dependencyList(profileDir, exclude) {
   const rows = []
   for (const [pkgName, spec] of Object.entries(deps)) {
     if (typeof spec !== 'string') continue
-    if (/^(link|file|workspace|portal):/iu.test(spec)) continue
+    if (/^(link|workspace|portal):/iu.test(spec)) continue
+    if (/^file:/iu.test(spec) && !isTgzSpec(spec)) continue
     if (!NPM_NAME_RE.test(pkgName) || skip.has(pkgName)) continue
-    rows.push({ name: pkgName, spec })
+    rows.push({ name: pkgName, spec, kind: isTgzSpec(spec) ? 'file' : 'registry' })
   }
   return rows
 }
@@ -2076,7 +3011,8 @@ function dependencyFacts(profileDir) {
   const rows = []
   for (const [name, spec] of Object.entries(deps)) {
     if (typeof spec !== 'string') continue
-    if (/^(link|file|workspace|portal):/iu.test(spec)) continue
+    if (/^(link|workspace|portal):/iu.test(spec)) continue
+    if (/^file:/iu.test(spec) && !isTgzSpec(spec)) continue
     const manifestPath = join(profileDir, 'node_modules', name, 'package.json')
     // 已装版本自己声明的 DSH 要求：读的是本地 node_modules 里的 manifest，
     // 不发任何网络请求。宿主闸门只认它，所以「装不上」的判断要按它来。
@@ -2091,6 +3027,7 @@ function dependencyFacts(profileDir) {
       ok: need === null || host === null ? null : dshRequirementOk(need, host),
       present: existsSync(manifestPath),
       bad: badVersionOf(name, installed ?? '') !== null,
+      kind: isTgzSpec(spec) ? 'file' : 'registry',
     })
   }
   return rows
@@ -2116,6 +3053,7 @@ function packageChoices(profileDir, settings, facts = null) {
       excluded: skip.has(row.name),
       need: row.need,
       ok: row.ok,
+      kind: row.kind === 'file' ? 'file' : 'registry',
     })
   }
   // 不能直接用 localeCompare：它的结果跟着系统区域变，同一个 profile 在不同机器上
@@ -2349,13 +3287,14 @@ function fastFetchEnv(settings) {
   }
 }
 
-async function installOne(runner, profileName, profileDir, pkgName, version, registry = '', settings = null) {
+async function installOne(runner, profileName, profileDir, pkgName, version, registry = '', settings = null, installSpec = '') {
   const probe = canTouch(profileDir, pkgName)
   if (!probe.ok) {
     writeLog('installSkippedBusy', [pkgName, probe.detail])
     return { name: pkgName, version, ok: false, busy: true, detail: oneLine('目录被占用，跳过：' + probe.detail, 400) }
   }
-  const args = [...runner.prefix, 'plugin', '--profile', profileName, 'add', pkgName + '@' + version]
+  const addArg = installSpec !== '' ? installSpec : pkgName + '@' + version
+  const args = [...runner.prefix, 'plugin', '--profile', profileName, 'add', addArg]
   // 选了安装源就让 pnpm 也走这个源：npm_config_registry 是 pnpm 也认的变量，
   // 只作用于这个子进程，不动 profile 的 .npmrc，也不动 pnpm 自己的配置。
   const env = { ...runner.env, CI: '1', ...(settings?.fastFetch === true ? { pnpm_config_fetch_retries: '1', pnpm_config_fetch_timeout: '20000', pnpm_config_network_concurrency: '4', pnpm_config_fetch_concurrency: '4' } : {}) }
@@ -2368,6 +3307,17 @@ async function installOne(runner, profileName, profileDir, pkgName, version, reg
   // 状态，before 永远是 null，下面两处 vanished 判定就都不会成立，救回逻辑是死代码。
   versionCache.delete(join(profileDir, 'node_modules', pkgName, 'package.json'))
   const before = installedVersion(profileDir, pkgName, null)
+  // 装前 pin（如 file:...tgz）记下来：救回「被卸掉的旧包」时优先按原 spec 装回，
+  // 否则 npm 上没有同名同版本（或本地 fork）时 restorePackage 用 npm 版本号会救不回来。
+  const beforeSpec = profileDependencySpec(profileDir, pkgName)
+  const restorePrevious = async () => {
+    if (isTgzSpec(beforeSpec)) {
+      const localArg = localTgzInstallArg(profileDir, beforeSpec, pkgName)
+      if (localArg === '') return { ok: false, detail: renderReason({ code: 'localTgzMissing', args: [pkgName, beforeSpec] }, settings?.lang) }
+      return restorePackage(runner, profileName, profileDir, pkgName, before, registry, localArg)
+    }
+    return restorePackage(runner, profileName, profileDir, pkgName, before, registry)
+  }
   // 动手前把旧版本目录整份拷一份。旧目录一旦被 pnpm 删掉、新包又没落盘，
   // 手里就还有一份能直接覆盖回去的副本——比重新跑一次安装更快，也不依赖源。
   if (before !== null && before !== version) backupPackage(profileDir, pkgName, before)
@@ -2385,7 +3335,7 @@ async function installOne(runner, profileName, profileDir, pkgName, version, reg
     const afterCancel = installedVersion(profileDir, pkgName, null)
     if (afterCancel === version) return { name: pkgName, version, ok: true, cancelled: true, detail: oneLine('已安装（取消时已落盘）：' + tail, 600) }
     if (afterCancel === null && before !== null) {
-      const restored = await restorePackage(runner, profileName, profileDir, pkgName, before, registry)
+      const restored = await restorePrevious()
       writeLog('packageVanished', [pkgName, before, restored.ok === true, restored.detail ?? ''])
       return { name: pkgName, version, ok: false, cancelled: true, vanished: true, restored: restored.ok === true, detail: oneLine('已取消；包被卸掉，' + (restored.ok === true ? '已恢复到 ' + before : '恢复也失败：' + (restored.detail ?? '')), 600) }
     }
@@ -2397,7 +3347,7 @@ async function installOne(runner, profileName, profileDir, pkgName, version, reg
     // 装前有、装后没了 = 包被卸掉了。这是比「装失败」严重得多的状态：
     // profile 的 package.json 还写着它，DSH 启动时会报 bundle 解析失败。
     if (before !== null && after === null) {
-      const restored = await restorePackage(runner, profileName, profileDir, pkgName, before, registry)
+      const restored = await restorePrevious()
       writeLog('packageVanished', [pkgName, before, restored.ok === true, restored.detail ?? ''])
       return {
         name: pkgName,
@@ -2423,7 +3373,7 @@ async function installOne(runner, profileName, profileDir, pkgName, version, reg
   if (onDisk === version) return { name: pkgName, version, ok: true, detail: oneLine(tail, 600) }
   // 命令说成功、磁盘上却什么都没有：同样算消失，按旧版本救回来。
   if (before !== null && onDisk === null) {
-    const restored = await restorePackage(runner, profileName, profileDir, pkgName, before, registry)
+    const restored = await restorePrevious()
     writeLog('packageVanished', [pkgName, before, restored.ok === true, restored.detail ?? ''])
     return {
       name: pkgName,
@@ -2454,8 +3404,8 @@ async function installOne(runner, profileName, profileDir, pkgName, version, reg
  * 「包已经不在盘上了」，所以这里不判断 before 是否等于目标版本，也不写历史——
  * 它是一次修复，不是一次升级。
  */
-async function restorePackage(runner, profileName, profileDir, pkgName, version, registry = '') {
-  const args = [...runner.prefix, 'plugin', '--profile', profileName, 'add', pkgName + '@' + version]
+async function restorePackage(runner, profileName, profileDir, pkgName, version, registry = '', installSpec = '') {
+  const args = [...runner.prefix, 'plugin', '--profile', profileName, 'add', installSpec !== '' ? installSpec : pkgName + '@' + version]
   const env = { ...runner.env, CI: '1' }
   if (registry !== '') env.npm_config_registry = registry
   const result = await runOnce(runner.command, args, {
@@ -4525,6 +5475,7 @@ async function runCycle(mode, ctxRef, options = {}) {
     // 镜像落后 / 兼容性拦下的明细：这一轮结束后写进 lastRun，界面按名字展示。
     const lagged = []
     const blocked = []
+    const collectors = { lagged, blocked }
     for (let i = 0; i < deps.length; i += FETCH_CONCURRENCY) {
       if (cancelRequested) break
       // 每批之间让出一次事件循环：同步读 package.json 和结果合批都在主线程上，
@@ -4533,56 +5484,7 @@ async function runCycle(mode, ctxRef, options = {}) {
       const batch = deps.slice(i, i + FETCH_CONCURRENCY)
       const answers = await Promise.all(batch.map(async (dep) => {
         if (cancelRequested) return null
-        const current = installedVersion(profileDir, dep.name, dep.spec)
-        try {
-          // 换了源就按那个源查：缓存键带 base，两个源的答案不会串。
-          const tags = await registryTags(dep.name, tagsBaseOf(settings.registry))
-          const tag = distTagFor(dep.name)
-          const target = typeof tags[tag] === 'string' ? tags[tag] : null
-          // 用了镜像时顺手比一次官方源。它不改变这一轮的判断，但「已经是最新」
-          // 这时候可能是假的——镜像没同步，官方源其实已经发了新版本。
-          const lag = await mirrorLagOf(dep.name, settings.registry, tags)
-          if (lag !== null) {
-            lagged.push({ name: dep.name, installed: current, ...lag })
-            writeLog('mirrorLag', [dep.name, lag.upstream, lag.mirror])
-          }
-          if (target === null) return { name: dep.name, current, why: { code: 'noTag', args: [tag] } }
-          if (current === null) return { name: dep.name, current, why: { code: 'noInstalled' } }
-          if (settings.ignoredVersions.includes(dep.name + '@' + target)) {
-            return { name: dep.name, current, target, why: { code: 'versionIgnored', args: [target] } }
-          }
-          const verdict = upgradeVerdict(target, current, tag, settings)
-          if (!verdict.ok) {
-            // 「已经是最新」不算异常，不必出现在 skipped 里。
-            if (verdict.code === 'latest') return null
-            return { name: dep.name, current, target, why: verdict.why }
-          }
-          // 兼容性预检：宿主闸门要等 bundle 卸下之后才拒绝，那时候快照已经白拍了、
-          // 插件也处于「卸了一半」的样子。这里先问一句，装不了就不进队列。
-          if (settings.compatCheck) {
-            const compat = await compatOf(dep.name, target, settings.registry)
-            if (compat !== null && !compat.ok) {
-              blocked.push({ name: dep.name, target, need: compat.range, dsh: compat.dsh, from: compat.from })
-              writeLog('compatBlocked', [dep.name, target, compat.range, compat.dsh])
-              return { name: dep.name, current, target, why: { code: 'compatBlocked', args: [target, compat.range, compat.dsh] } }
-            }
-          }
-          // 这个版本之前装失败过、还在抑制窗口内：这一轮不再试它。
-          const until = suppressedUntil(dep.name, target, settings, new Date())
-          if (until !== null) {
-            return {
-              name: dep.name,
-              current,
-              target,
-              // 这里是服务端拼的纯文本，拿不到浏览器时区，所以显式写 UTC，
-              // 免得把一个 UTC 时刻当成本地时间读。
-              why: { code: 'suppressed', args: [until.toISOString().slice(0, 16).replace('T', ' ')] },
-            }
-          }
-          return { name: dep.name, current, target, tag }
-        } catch (error) {
-          return { name: dep.name, current, why: { code: 'lookupFailed', args: [oneLine(error?.message ?? error, 120)] } }
-        }
+        return scanDependencyCandidate(profileDir, dep, settings, options?.fresh === true, collectors)
       }))
       const split = splitAnswers(answers)
       report.updates.push(...split.updates)
@@ -4683,7 +5585,7 @@ async function runCycle(mode, ctxRef, options = {}) {
       blocked: Array.isArray(report.blocked) ? report.blocked : [],
       deferred: Array.isArray(report.deferred) ? report.deferred : [],
       // 结构化存：界面要分开排「包名」和「版本」，句子做不到。
-      updates: report.updates.map((item) => ({ name: item.name, from: item.current ?? '', to: item.target })),
+      updates: report.updates.map((item) => ({ name: item.name, from: item.current ?? '', to: item.target, tag: typeof item.tag === 'string' ? item.tag : '' })),
       installed: report.installed.map((item) => item.name + '@' + item.version + (item.ok ? '' : ' !failed')),
       reload: report.reload?.status ?? 'none',
       // 热生效未完成且原因是「个别条目没恢复」时，单独存下条目清单，界面与后续排查都能用。
@@ -4704,9 +5606,67 @@ async function applyUpdates(ctxRef, report, settings, runner, profileDir, profil
     // 自身放到最后：换掉自身之后，这一轮剩下的代码就来自旧模块了。
     const ordered = report.updates.slice().sort((a, b) => (a.name === name ? 1 : b.name === name ? -1 : 0))
     const total = ordered.length
+    // GitHub Release 来源的包各自要下载+SHA256 校验，不能塞进 registry 的合并 pnpm 命令里。
+    const registryOrdered = ordered.filter((item) => !(item.source === 'github' && item.github))
+    const githubOrdered = ordered.filter((item) => item.source === 'github' && item.github)
+    let progressDone = 0
+    let githubPrecheckFailed = false
+    const recordOutcome = (update, outcome) => {
+      const policy = outcome.policy ?? null
+      report.installed.push(outcome)
+      writeLog('install', [update.name, update.target, outcome.ok === true, outcome.detail ?? ''])
+      if (outcome.cancelled === true) {
+        report.cancelled = (report.cancelled ?? 0) + 1
+        writeLog('runCancelledInstall', [update.name, outcome.ok === true])
+      }
+      if (outcome.ok) {
+        clearFailure(update.name, update.target)
+        appendHistory({
+          at: new Date().toISOString(),
+          name: update.name,
+          from: update.current,
+          to: update.target,
+          tag: update.tag,
+          profile: profileName,
+          fromSpec: typeof update.fromSpec === 'string' && update.fromSpec !== '' ? update.fromSpec : undefined,
+          rolledBack: false,
+        })
+      } else if (outcome.cancelled === true) {
+        // 取消导致未装上：已记取消，不记失败抑制。
+      } else if (outcome.vanished === true) {
+        writeLog('vanishedBlocked', [update.name, outcome.restored === true])
+        report.blocked.push({
+          name: update.name,
+          target: update.target,
+          need: '',
+          dsh: '',
+          from: outcome.restored === true ? 'restored' : 'broken',
+        })
+        if (outcome.restored !== true) {
+          report.status = 'failed'
+          report.reason = { code: 'vanishedBroken', args: [update.name] }
+        }
+      } else if (outcome.busy === true) {
+        writeLog('skippedBusy', [update.name])
+        report.skipped.push({ name: update.name, current: update.current, target: update.target, why: { code: 'skippedBusy', args: [1] } })
+      } else if (policy !== null) {
+        writeLog('installTooNew', [update.name, update.target, policy.readyAt ?? ''])
+        noteFailure(update.name, update.target, policy.readyAt ?? '')
+        // 策略拒绝时 pnpm 已经把 pin 与锁文件改脏了；只在整批都没成功时整份还原，避免把已成功的新版 pin 退回去。
+        if (!report.installed.some((row) => row.ok === true)) restoreManifests(profileDir, report.snapshot)
+        report.skipped.push({
+          name: update.name,
+          current: update.current,
+          target: update.target,
+          why: { code: 'tooNew', args: [String(policy.readyAt ?? '').slice(0, 16).replace('T', ' ')] },
+        })
+      } else {
+        noteFailure(update.name, update.target)
+      }
+    }
     // 先试一次合并安装：多个包合成一条 pnpm 命令，依赖树只解析一次。
     // 返回 null（单包、有自身、目录被占）就退回下面的逐包路径，行为与旧版一致。
-    const batchTargets = ordered.map((update) => ({ name: update.name, version: update.target }))
+    const batchTargets = registryOrdered.map((update) => ({ name: update.name, version: update.target }))
     let batchDone = false
     if (batchTargets.length > 1 && cancelRequested) {
       report.status = 'cancelled'
@@ -4731,140 +5691,65 @@ async function applyUpdates(ctxRef, report, settings, runner, profileDir, profil
       }
       if (batchOutcomes !== null) {
         batchDone = true
+        progressDone = batchTargets.length
         for (const outcome of batchOutcomes) {
-          const update = ordered.find((item) => item.name === outcome.name)
+          const update = registryOrdered.find((item) => item.name === outcome.name)
           if (update === undefined) continue
-          const policy = outcome.policy ?? null
-          report.installed.push(outcome)
-          writeLog('install', [update.name, update.target, outcome.ok === true, outcome.detail ?? ''])
-          if (outcome.cancelled === true) {
-            report.cancelled = (report.cancelled ?? 0) + 1
-            writeLog('runCancelledInstall', [update.name, outcome.ok === true])
-          }
-          if (outcome.ok) {
-            clearFailure(update.name, update.target)
-            appendHistory({
-              at: new Date().toISOString(),
-              name: update.name,
-              from: update.current,
-              to: update.target,
-              tag: update.tag,
-              profile: profileName,
-              rolledBack: false,
-            })
-          } else if (outcome.cancelled === true) {
-            // 取消导致未装上：已记取消，不记失败抑制。
-          } else if (outcome.vanished === true) {
-            writeLog('vanishedBlocked', [update.name, outcome.restored === true])
-            report.blocked.push({
-              name: update.name,
-              target: update.target,
-              need: '',
-              dsh: '',
-              from: outcome.restored === true ? 'restored' : 'broken',
-            })
-            if (outcome.restored !== true) {
-              report.status = 'failed'
-              report.reason = { code: 'vanishedBroken', args: [update.name] }
-            }
-          } else if (policy !== null) {
-            // 包太新：不是故障。记下门槛时刻，到点之前不再重试。
-            writeLog('installTooNew', [update.name, update.target, policy.readyAt ?? ''])
-            noteFailure(update.name, update.target, policy.readyAt ?? '')
-            // 同逐包路径：把 pnpm 改脏的 pin 与锁文件还原回去。
-            // 但这一批里若已经有包装成功了，就不能整份还原——那会把成功者的
-            // pin 也退回旧版，而 node_modules 里已是新版本，两边对不上。
-            // pnpm 对多个包是一次事务，全失败时整份还原是安全的。
-            if (!report.installed.some((row) => row.ok === true)) restoreManifests(profileDir, report.snapshot)
-            report.skipped.push({
-              name: update.name,
-              current: update.current,
-              target: update.target,
-              why: { code: 'tooNew', args: [String(policy.readyAt ?? '').slice(0, 16).replace('T', ' ')] },
-            })
-          } else {
-            noteFailure(update.name, update.target)
-          }
+          recordOutcome(update, outcome)
         }
       }
     }
-    if (!batchDone) for (let i = 0; i < ordered.length; i += 1) {
+    if (!batchDone) {
+      for (let i = 0; i < registryOrdered.length; i += 1) {
+        if (cancelRequested) break
+        const update = registryOrdered[i]
+        progressDone += 1
+        setProgress({ phase: 'installing', index: progressDone, total, name: update.name, line: '', startedAt: Date.now() })
+        writeLog('installing', [progressDone, total, update.name])
+        const slowTimer = setTimeout(() => {
+          writeLog('installTimeout', [update.name, Math.round(INSTALL_SLOW_MS / 60000)])
+        }, INSTALL_SLOW_MS)
+        slowTimer.unref?.()
+        let outcome
+        try {
+          outcome = await installOne(runner, profileName, profileDir, update.name, update.target, settings.registry, settings)
+        } finally {
+          clearTimeout(slowTimer)
+        }
+        recordOutcome(update, outcome)
+      }
+    }
+    // GitHub Release 源：逐个先下载校验，再交给宿主 plugin add 本地 tgz 安装。
+    // 注意放在 if (!batchDone) 外面：registry 合并安装成功时，GitHub 更新这一轮也必须装上。
+    for (const update of githubOrdered) {
       if (cancelRequested) break
-      const update = ordered[i]
-      // 每装一个之前更新一次进度；日志也写一行，日志卡片里能看到同样的话。
-      setProgress({ phase: 'installing', index: i + 1, total, name: update.name, line: '', startedAt: Date.now() })
-      writeLog('installing', [i + 1, total, update.name])
-      // 慢装提示：到点就报，不等整个命令结束。pnpm 的网络重试会把 WARN
-      // 攒到结束才吐出来，中途必须有个「还在跑、已经跑了多久」的锚点。
-      const startedAt = Date.now()
+      progressDone += 1
+      setProgress({ phase: 'installing', index: progressDone, total, name: update.name, line: '', startedAt: Date.now() })
+      writeLog('installing', [progressDone, total, update.name])
       const slowTimer = setTimeout(() => {
         writeLog('installTimeout', [update.name, Math.round(INSTALL_SLOW_MS / 60000)])
       }, INSTALL_SLOW_MS)
       slowTimer.unref?.()
-      let outcome
+      let outcome = null
       try {
-        outcome = await installOne(runner, profileName, profileDir, update.name, update.target, settings.registry, settings)
+        const prepared = await prepareGithubTarball(update, settings, profileDir)
+        if (!prepared.ok) {
+          githubPrecheckFailed = true
+          writeLog('installPrecheckFailed', [update.name, prepared.reason])
+          report.skipped.push({ name: update.name, current: update.current, target: update.target, why: prepared.reason })
+        } else {
+          writeLog('githubTarballReady', [update.name, update.target, prepared.cached === true])
+          outcome = await installOne(runner, profileName, profileDir, update.name, update.target, settings.registry, settings, update.name + '@' + prepared.depSpec)
+        }
+      } catch (error) {
+        githubPrecheckFailed = true
+        const reason = { code: 'githubDownloadFailed', args: [update.github?.assetName ?? update.name, oneLine(error?.message ?? error, 160)] }
+        writeLog('installPrecheckFailed', [update.name, reason])
+        report.skipped.push({ name: update.name, current: update.current, target: update.target, why: reason })
       } finally {
         clearTimeout(slowTimer)
       }
-      report.installed.push(outcome)
-      writeLog('install', [update.name, update.target, outcome.ok === true, outcome.detail ?? ''])
-      if (outcome.cancelled === true) {
-        report.cancelled = (report.cancelled ?? 0) + 1
-        writeLog('runCancelledInstall', [update.name, outcome.ok === true])
-      }
-      if (outcome.ok) {
-        clearFailure(update.name, update.target)
-        appendHistory({
-          at: new Date().toISOString(),
-          name: update.name,
-          from: update.current,
-          to: update.target,
-          tag: update.tag,
-          profile: profileName,
-          rolledBack: false,
-        })
-      } else if (outcome.cancelled === true) {
-        // 取消后没能装好：已记录取消，不计失败抑制。
-      } else if (outcome.vanished === true) {
-        // 包被卸掉了：这是最严重的一类失败，抑制没有意义（抑制的是「这个版本装不上」，
-        // 而这里的问题是本该在盘上的包没了）。已恢复就照常记录，没恢复就标出来。
-        writeLog('vanishedBlocked', [update.name, outcome.restored === true])
-        report.blocked.push({
-          name: update.name,
-          target: update.target,
-          need: '',
-          dsh: '',
-          from: outcome.restored === true ? 'restored' : 'broken',
-        })
-        if (outcome.restored !== true) {
-          report.status = 'failed'
-          report.reason = { code: 'vanishedBroken', args: [update.name] }
-        }
-      } else if (outcome.busy === true) {
-        // 目录被别的进程占着：这一轮跳过，不记失败（记了会白白抑制一整个版本）。
-        writeLog('skippedBusy', [update.name])
-        report.skipped.push({ name: update.name, current: update.current, target: update.target, why: { code: 'skippedBusy', args: [1] } })
-      } else if (outcome.policy !== undefined && outcome.policy !== null) {
-        // 包太新：不是故障，是「还没到时候」。记下 pnpm 给的门槛时刻，
-        // 到点之前不再重试——但不能按「失败 + 抑制时长」记，那会把时间算错。
-        writeLog('installTooNew', [update.name, update.target, outcome.policy.readyAt ?? ''])
-        noteFailure(update.name, update.target, outcome.policy.readyAt ?? '')
-        // 策略拒绝时 pnpm 已经把 pin 与锁文件改脏了，必须还原，否则这个 profile
-        // 之后任何 pnpm 操作都会失败（0.9.15 就是被这样挡住的）。
-        // 但同一轮里已经装成功的包不能跟着退回：它们的 pin 必须留在新版，
-        // 否则清单说旧版、磁盘是新版，下次 pnpm 会因为锁文件不一致直接失败。
-        if (!report.installed.some((row) => row.ok === true)) restoreManifests(profileDir, report.snapshot)
-        report.skipped.push({
-          name: update.name,
-          current: update.current,
-          target: update.target,
-          why: { code: 'tooNew', args: [String(outcome.policy.readyAt ?? '').slice(0, 16).replace('T', ' ')] },
-        })
-      } else {
-        // 记下失败，下一轮跳过这个版本，而不是每轮都撞一次同样的墙。
-        noteFailure(update.name, update.target)
-      }
+      if (outcome !== null) recordOutcome(update, outcome)
     }
     const cancelledDuringInstall = cancelRequested === true
     const okCount = report.installed.filter((item) => item.ok).length
@@ -4878,7 +5763,9 @@ async function applyUpdates(ctxRef, report, settings, runner, profileDir, profil
     setProgress({ phase: 'applying', index: total, total, name: '', line: '', startedAt: Date.now() })
     if (okCount === 0) {
       report.status = 'failed'
-      report.reason = { code: 'noneInstalled' }
+      report.reason = githubPrecheckFailed && report.skipped.length > 0
+        ? { code: 'allPrecheckSkipped', args: [report.skipped.length, report.skipped[0].why] }
+        : { code: 'noneInstalled' }
       return report
     }
     if (!settings.hotReload) {
@@ -4962,10 +5849,46 @@ async function rollbackOne(ctxRef, entryName) {
   // 回滚同样是把包换成一个别的版本：那个旧版本声明的 engines.dsh 可能不满足当前宿主。
   // 不先问一句，宿主的闸门会在 bundle 已经卸下之后才拒绝，留下一半装的状态——
   // 和切版本踩的是同一个坑，所以走同一条预检。
-  const compat = await compatOf(row.name, row.from, settings.registry)
-  if (compat !== null && !compat.ok) {
-    writeLog('rollbackBlocked', [row.name, row.from, compat.range, compat.dsh])
-    return { ok: false, reason: { code: 'compatBlocked', args: [row.from, compat.range, compat.dsh] } }
+  const rowSpec = typeof row.fromSpec === 'string' ? row.fromSpec : ''
+  const localArg = localTgzInstallArg(profileDir, rowSpec, row.name)
+  if (localArg === '' && isTgzSpec(rowSpec)) {
+    // 原 tgz 已不在本地（例如缓存过期被清）：优先从 GitHub Release 重新取回同一版本的原包装回，
+    // 绝不静默退回 npm——npm 上的同名包不一定是同一份构建。
+    const fetchedSpec = await fetchOriginalGithubSpec(ctxRef, profileDir, row.name, row.from, settings)
+    if (fetchedSpec !== null) {
+      const runner = cliRunner()
+      if (runner === null) return { ok: false, reason: { code: 'noCli' } }
+      const lock = takeProfileLock(profileDir, new Date())
+      if (!lock.ok) return { ok: false, reason: lock.reason }
+      try {
+        const outcome = await installOne(runner, profileName, profileDir, row.name, row.from, settings.registry, settings, fetchedSpec)
+        if (!outcome.ok) return { ok: false, reason: outcome.detail ?? '' }
+      } finally {
+        releaseProfileLock(lock)
+      }
+      writeLog('rollback', [row.name, row.from, row.to, true, 'github refetch'])
+      const reload = await recordRollbackSuccess(row, profileName, settings, ctxRef)
+      return { ok: true, name: row.name, to: row.from, reload: reload.status }
+    }
+    return { ok: false, reason: { code: 'localTgzMissing', args: [row.name, rowSpec] } }
+  }
+  if (localArg !== '') {
+    // 旧版来自本地 tgz：回滚直接装回原 tgz，不走 npm（npm 上可能根本没有这一版）。
+    // 预检直接读 tgz 里的 engines.dsh，理由与 npm 预检一致（避免先卸后拒）。
+    const tgzPath = filePathFromSpec(profileDir, rowSpec)
+    const verify = tgzPath !== null
+      ? await verifyTarballManifest(tgzPath, row.name, row.from, settings)
+      : { ok: false, reason: { code: 'githubSourceMismatch', args: [row.name] } }
+    if (!verify.ok) {
+      writeLog('installPrecheckFailed', [row.name, verify.reason])
+      return { ok: false, reason: verify.reason }
+    }
+  } else {
+    const compat = await compatOf(row.name, row.from, settings.registry)
+    if (compat !== null && !compat.ok) {
+      writeLog('rollbackBlocked', [row.name, row.from, compat.range, compat.dsh])
+      return { ok: false, reason: { code: 'compatBlocked', args: [row.from, compat.range, compat.dsh] } }
+    }
   }
   const runner = cliRunner()
   if (runner === null) return { ok: false, reason: { code: 'noCli' } }
@@ -4975,13 +5898,35 @@ async function rollbackOne(ctxRef, entryName) {
   if (!lock.ok) return { ok: false, reason: lock.reason }
   let outcome
   try {
-    outcome = await installOne(runner, profileName, profileDir, row.name, row.from, settings.registry)
+    outcome = await installOne(runner, profileName, profileDir, row.name, row.from, settings.registry, settings, localArg)
   } finally {
     releaseProfileLock(lock)
   }
   writeLog('rollback', [row.name, row.from, row.to, outcome.ok === true, outcome.detail ?? ''])
   if (!outcome.ok) return { ok: false, reason: outcome.detail }
-  const next = rows.slice()
+  const reload = await recordRollbackSuccess(row, profileName, settings, ctxRef)
+  return { ok: true, name: row.name, to: row.from, reload: reload.status }
+}
+
+async function fetchOriginalGithubSpec(ctxRef, profileDir, pkgName, version, settings) {
+  try {
+    const gh = resolveGithubTargetByVersion(profileDir, pkgName, version, settings, true)
+    const meta = gh && typeof gh.then === 'function' ? await gh : gh
+    if (meta === null || meta === undefined) return null
+    const prepared = await prepareGithubTarball(
+      { name: pkgName, target: version, github: meta },
+      settings,
+      profileDir,
+    )
+    return prepared.ok === true ? prepared.depSpec : null
+  } catch {
+    return null
+  }
+}
+
+async function recordRollbackSuccess(row, profileName, settings, ctxRef) {
+  const rowSpec = typeof row.fromSpec === 'string' ? row.fromSpec : ''
+  const next = readHistory().slice()
   next.unshift({
     at: new Date().toISOString(),
     name: row.name,
@@ -4989,12 +5934,13 @@ async function rollbackOne(ctxRef, entryName) {
     to: row.from,
     tag: 'rollback',
     profile: profileName,
+    fromSpec: rowSpec !== '' ? rowSpec : undefined,
     rolledBack: true,
   })
   saveHistory(next)
   let reload = { status: 'skipped', reason: { code: 'rollbackRestart' } }
   if (settings.hotReload) reload = await hotApply(ctxRef.ctx, [])
-  return { ok: true, name: row.name, to: row.from, reload: reload.status }
+  return reload
 }
 
 /* ── 一键兼容修复 ──────────────────────────────────────────────────────
@@ -6928,9 +7874,39 @@ function registerRoutes(scope, ctxRef) {
           }
           try {
             const live = settingsOf(ctxRef.config)
-            // fresh=1 绕过 5 分钟缓存：刚发了新版时，等缓存过期才看见没有道理。
-            const listed = await publishedVersions(target, live.registry, url.searchParams.get('fresh') === '1')
             const profileDir = profileDirOf(ctxRef.ctx)
+            const fresh = url.searchParams.get('fresh') === '1'
+            // 手动点「版本列表」是显式查看，即使没开自动 GitHub 检查也把 GitHub 版本列出来供切换。
+            const ghSource = githubSourceForPackage(profileDir, target, { ...live, githubReleaseCheck: true }, null)
+            let listed
+            try {
+              // fresh=1 绕过 5 分钟缓存：刚发了新版时，等缓存过期才看见没有道理。
+              listed = await publishedVersions(target, live.registry, fresh)
+            } catch (npmError) {
+              // 本地 file: tgz 包可能根本没发到 npm：只要它有 GitHub Release 来源，
+              // 就不让 npm 的 404 把版本列表整个拖垮，改用 GitHub Release 列表。
+              if (ghSource === null) throw npmError
+              listed = { name: target, latest: '', tag: 'github', tagVersion: '', total: 0, versions: [], source: 'github' }
+            }
+            if (ghSource !== null) {
+              try {
+                const releases = await githubReleases(ghSource.repo, fresh)
+                const byVersion = new Map(listed.versions.map((row) => [row.version, row]))
+                for (const release of releases) {
+                  const ver = normalizeVersionLabel(release?.tag_name)
+                  if (ver === null) continue
+                  if (byVersion.has(ver)) {
+                    byVersion.get(ver).source = byVersion.get(ver).source ?? 'npm'
+                    continue
+                  }
+                  byVersion.set(ver, { version: ver, need: '', ok: null, source: 'github' })
+                }
+                const merged = [...byVersion.values()].sort((a, b) => compareVersions(b.version, a.version))
+                listed = { ...listed, versions: merged.slice(0, 100), githubRepo: ghSource.repo }
+              } catch (error) {
+                writeLog('githubVersionsFailed', [target, oneLine(error?.message ?? error, 120)])
+              }
+            }
             // 带上「这台宿主上加载失败过」的版本，界面直接把那些行标出来、按钮禁用。
             // 用 badVersionOf 而不是直接读文件：它会过滤掉「在别的 DSH 版本上炸的」记录，
             // 换了宿主之后那条结论就过时了，不该继续把版本标红。
@@ -7149,7 +8125,7 @@ function registerRoutes(scope, ctxRef) {
             sendJson(res, 400, { error: 'missing name or version' })
             return
           }
-          const outcome = await switchVersion(ctxRef, target, version)
+          const outcome = await switchVersion(ctxRef, target, version, { manual: true })
           sendJson(res, outcome.ok ? 200 : 409, {
             ...outcome,
             reason: outcome.reason === undefined ? '' : renderReason(outcome.reason, url.searchParams.get('lang')),

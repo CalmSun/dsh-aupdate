@@ -28,6 +28,13 @@ Expand any plugin to see its published versions; each row can be marked "do not 
 
 The Versions page now ends with a compatibility repair card. It lists selected profile plugins rejected by the running host: local plugins only get outdated engines.dsh or DSH peer declarations corrected; registry plugins are switched to a compatible release. Changes are backed up, reloaded through the host, and rolled back automatically if the host rejects them or the target entry is not active. Plugins whose code needs an API migration are not guessed at; the card shows diagnostics and commands you can run. See the documented limits in the English guide.
 
+## Prerelease refinement, GitHub Release sources, and prerelease badge
+
+- **Prerelease / `next` checks for regular packages**: with `allowPrerelease` enabled, regular npm packages are no longer limited to `latest` — the `next` dist-tag is checked by default (`prereleaseNextTag`), and scanning all prerelease versions can be enabled with `prereleaseAll`. Candidates still go through per-version ignore, major policy, DSH compatibility pre-checks and failure suppression; both sub-options are disabled and ignored while `allowPrerelease` is off.
+- **GitHub Release update source**: packages installed from a local `file:...tgz` (such as `dsh-ops`) can be updated from GitHub Releases even when npm has no new version — auto-detected from `package.json` repository/homepage/bugs fields (`githubReleaseCheck`, default on) or explicit `package = owner/repo` mappings (`githubSources`). Downloaded `.tgz` assets must pass SHA256 verification (GitHub asset `digest` first, `SHA256SUMS` fallback) and package name/version/`engines.dsh` checks before installing via `dsh plugin add`. The three install safety rails, backups and automatic rollback remain in force.
+- **Version management for local tgz packages**: local tgz rows show a GitHub badge (with the online uninstall button hidden); expanding them merges GitHub Release and npm versions, manual switching works even when automatic checking is off, and rollback reads the per-package backup directory.
+- **Prerelease badge**: prerelease target versions (such as `x.y.z-alpha/beta/rc`) carry a "Prerelease" badge in the update list, the corner notification, and the version list (hover shows whether it came from the npm `next` tag).
+
 ## 1.1.0 polish
 
 - **Profile-scoped repair state**: the last repair result and plan cache are bound to their profile root, so switching profiles or data homes never carries stale results into another profile; plan errors are logged as `repairPlanFailed`.

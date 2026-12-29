@@ -92,7 +92,11 @@ A successful install clears the record.
 |---|---|---|
 | `exclude` | `[]` | Never update these; whatever is listed stays out of auto-updates |
 | `allowMajor` | `true` | When off, stay within the same major version |
-| `allowPrerelease` | `false` | When off, skip prereleases; the `next` tag is unaffected |
+| `allowPrerelease` | `false` | When off, skip prereleases of regular packages; the `next` tag of official `@deepseek-ai/dsh-*` packages is still unaffected |
+| `prereleaseNextTag` | `true` | Effective only when `allowPrerelease` is on: also check a regular package's `next` dist-tag besides `latest`, and pick it when newer and compatible |
+| `prereleaseAll` | `false` | Effective only when `allowPrerelease` is on: also scan prerelease versions from cached `/versions` metadata (5-minute cache) instead of pulling the full `packument` every cycle |
+| `githubReleaseCheck` | `true` | Let local `file:*.tgz` packages auto-detect a GitHub repository from their installed `package.json` `repository`/`homepage`/`bugs` fields and check Releases; explicit mappings bypass this switch |
+| `githubSources` | `{}` | Explicit `package → GitHub repository` map (UI rows like `dsh-ops = T-Auto/dsh-ops` or a repo URL); mapped local tgz packages always check GitHub Releases |
 | `idleOnly` | `true` | Hold off while anything is busy (see below) |
 | `hotReload` | `true` | Apply in place after install instead of waiting for a restart |
 | `maxPerCycle` | `0` | Installs per cycle; 0 means no limit |

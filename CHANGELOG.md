@@ -9,6 +9,12 @@
 > `package.json`（是拿前一个提交的状态发布的）。因此它们**没有对应的 git tag 与 Release**，
 > 也不在下面的 `## [x.y.z]` 列表里。要装请用 npm 版本号，或直接装 latest。
 
+## [Unreleased]
+
+- 普通包预发布细分检查：`allowPrerelease` 开启后，新增 `prereleaseNextTag`（默认开，额外检查 npm `next` 标签）与 `prereleaseAll`（默认关，扫描未挂标签的预发布版本）两个子开关。
+- GitHub Release 更新源：新增 `githubReleaseCheck`（默认开）与 `githubSources` 显式仓库映射；本地 `file:*.tgz` 包可自动从 `package.json` 识别 GitHub 仓库并检查 Release，下载后强制 SHA256 与 `engines.dsh` 校验再经宿主 `plugin add` 安装；支持本地 tgz 包的合并版本列表、手动切换与按包备份回滚；原 tgz 文件已丢失时拒绝用 npm 同名包冒充救回或回滚。
+- 预发布版本标识：`x.y.z-alpha/beta/rc` 形式的预发布目标版本在更新列表、提醒与版本管理中显示「预发布」徽标（next 标签来源带悬停说明）。
+
 ## [1.1.0] — 2026-12-27
 
 在 1.0.9「一键兼容修复」基础上做细节打磨与状态一致性收口，保持功能范围不变，重点降低跨 profile 串状态与后台任务刷新滞后的风险。
