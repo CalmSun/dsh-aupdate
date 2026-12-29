@@ -372,6 +372,12 @@ function makeLogTemplates(lang) {
       ? `修复 ${name}（${action}）→ ${outcome}${detail ? '：' + detail : ''}`
       : `Repair ${name} (${action}) → ${outcome}${detail ? ': ' + detail : ''}`),
     repairFailed: (detail) => (zh ? `兼容修复失败：${detail}` : `Compatibility repair failed: ${detail}`),
+    batchRetryFailed: (n, names) => (zh
+      ? `合并安装有 ${n} 项未成功，拆分为单包重试：${names}`
+      : `Batch install failed for ${n} item(s); retrying individually: ${names}`),
+    failuresRetry: (removed, target) => (zh
+      ? `已清除 ${removed} 条失败抑制记录并重试：${target}`
+      : `Cleared ${removed} failure suppression record(s) for retry: ${target}`),
   }
 }
 
@@ -478,6 +484,7 @@ function makeReasonTemplates(lang) {
     lastSummary: (at, reason) => (zh ? `上一次：${at}；${reason}` : `Last run: ${at}; ${reason}`),
     stateBroken: () => (zh ? '没能完成，插件状态需要核对' : 'Did not finish; plugin state needs a check'),
     alreadyRunning: () => (zh ? '已经有一轮在跑' : 'A cycle is already running'),
+    installFailed: (detail) => (zh ? `安装失败：${detail}` : `Install failed: ${detail}`),
   }
 }
 
@@ -1146,6 +1153,9 @@ function readLastRun() {
     blocked: Array.isArray(raw.blocked)
       ? raw.blocked.filter((row) => row !== null && typeof row === 'object' && typeof row.name === 'string')
       : [],
+    skipped: Array.isArray(raw.skipped)
+      ? raw.skipped.filter((row) => row !== null && typeof row === 'object' && typeof row.name === 'string')
+      : [],
   }
 }
 
@@ -1362,6 +1372,46 @@ function noteFailure(pkgName, version, until = '') {
   if (typeof until === 'string' && until !== '') row.until = until
   rows.unshift(row)
   saveFailures(rows)
+}
+
+/**
+ * 清除「装失败」抑制记录（不动 'load!' 前缀的加载失败黑名单）。
+ * 不传 names 或传空数组时清空全部失败抑制；传包名列表时只清这些包的。
+ */
+function clearSuppressedFailures(names = null) {
+  const only = Array.isArray(names) && names.length > 0 ? new Set(names) : null
+  const rows = readFailures()
+  const kept = rows.filter((row) => {
+    if (typeof row.key !== 'string' || row.key.startsWith('load!')) return true
+    if (only === null) return false
+    const at = row.key.lastIndexOf('@')
+    const pkg = at > 0 ? row.key.slice(0, at) : row.key
+    return !only.has(pkg)
+  })
+  const removed = rows.length - kept.length
+  if (removed > 0) saveFailures(kept)
+  return removed
+}
+
+/**
+ * 合并安装失败时拆分责任：
+ * 只有「普通失败」才需要拆单重试；策略拒绝（tooNew）、目录忙、vanished、用户取消属于已确定的结论，不重复跑。
+ */
+function planBatchFallback(batchOutcomes, cancelRequested = false) {
+  const list = Array.isArray(batchOutcomes) ? batchOutcomes : []
+  const settledOutcomes = []
+  const retryNames = []
+  for (const outcome of list) {
+    if (outcome === null || typeof outcome !== 'object') continue
+    const retryable = outcome.ok !== true &&
+      outcome.cancelled !== true &&
+      outcome.vanished !== true &&
+      outcome.busy !== true &&
+      outcome.policy == null
+    if (!cancelRequested && retryable) retryNames.push(outcome.name)
+    else settledOutcomes.push(outcome)
+  }
+  return { retryNames, settledOutcomes }
 }
 
 function clearFailure(pkgName, version) {
@@ -2358,7 +2408,8 @@ async function installOne(runner, profileName, profileDir, pkgName, version, reg
   const args = [...runner.prefix, 'plugin', '--profile', profileName, 'add', pkgName + '@' + version]
   // 选了安装源就让 pnpm 也走这个源：npm_config_registry 是 pnpm 也认的变量，
   // 只作用于这个子进程，不动 profile 的 .npmrc，也不动 pnpm 自己的配置。
-  const env = { ...runner.env, CI: '1', ...(settings?.fastFetch === true ? { pnpm_config_fetch_retries: '1', pnpm_config_fetch_timeout: '20000', pnpm_config_network_concurrency: '4', pnpm_config_fetch_concurrency: '4' } : {}) }
+  // prefer-online：绕过 pnpm 默认的元数据新鲜期缓存（缓存新鲜期内可能拿到旧的 packument，误判无新版本）。
+  const env = { ...runner.env, CI: '1', npm_config_prefer_online: 'true', pnpm_config_prefer_online: 'true', ...(settings?.fastFetch === true ? { pnpm_config_fetch_retries: '1', pnpm_config_fetch_timeout: '20000', pnpm_config_network_concurrency: '4', pnpm_config_fetch_concurrency: '4' } : {}) }
   if (registry !== '') env.npm_config_registry = registry
   // 装前记下磁盘上是什么：pnpm 换版本时是「先删旧目录、再 import 新的」，
   // 一旦 import 被 EPERM 之类打断，旧版就没了、新版也没落盘——包整个消失。
@@ -2503,7 +2554,8 @@ async function installBatch(runner, profileName, profileDir, batch, registry = '
     if (from !== null && from !== item.version) backupPackage(profileDir, item.name, from)
   }
   const args = [...runner.prefix, 'plugin', '--profile', profileName, 'add', ...batch.map((item) => item.name + '@' + item.version)]
-  const env = { ...runner.env, CI: '1', ...(settings?.fastFetch === true ? { pnpm_config_fetch_retries: '1', pnpm_config_fetch_timeout: '20000', pnpm_config_network_concurrency: '4', pnpm_config_fetch_concurrency: '4' } : {}) }
+  // prefer-online：绕过 pnpm 默认的元数据新鲜期缓存（缓存新鲜期内可能拿到旧的 packument，误判无新版本）。
+  const env = { ...runner.env, CI: '1', npm_config_prefer_online: 'true', pnpm_config_prefer_online: 'true', ...(settings?.fastFetch === true ? { pnpm_config_fetch_retries: '1', pnpm_config_fetch_timeout: '20000', pnpm_config_network_concurrency: '4', pnpm_config_fetch_concurrency: '4' } : {}) }
   if (registry !== '') env.npm_config_registry = registry
   const result = await runOnce(runner.command, args, {
     cwd: profileDir,
@@ -4684,6 +4736,7 @@ async function runCycle(mode, ctxRef, options = {}) {
       deferred: Array.isArray(report.deferred) ? report.deferred : [],
       // 结构化存：界面要分开排「包名」和「版本」，句子做不到。
       updates: report.updates.map((item) => ({ name: item.name, from: item.current ?? '', to: item.target })),
+      skipped: (Array.isArray(report.skipped) ? report.skipped : []).map((item) => ({ name: item.name, current: item.current ?? '', target: item.target ?? '', why: item.why ?? null })),
       installed: report.installed.map((item) => item.name + '@' + item.version + (item.ok ? '' : ' !failed')),
       reload: report.reload?.status ?? 'none',
       // 热生效未完成且原因是「个别条目没恢复」时，单独存下条目清单，界面与后续排查都能用。
@@ -4704,109 +4757,11 @@ async function applyUpdates(ctxRef, report, settings, runner, profileDir, profil
     // 自身放到最后：换掉自身之后，这一轮剩下的代码就来自旧模块了。
     const ordered = report.updates.slice().sort((a, b) => (a.name === name ? 1 : b.name === name ? -1 : 0))
     const total = ordered.length
-    // 先试一次合并安装：多个包合成一条 pnpm 命令，依赖树只解析一次。
-    // 返回 null（单包、有自身、目录被占）就退回下面的逐包路径，行为与旧版一致。
-    const batchTargets = ordered.map((update) => ({ name: update.name, version: update.target }))
-    let batchDone = false
-    if (batchTargets.length > 1 && cancelRequested) {
-      report.status = 'cancelled'
-      report.reload = { status: 'skipped', reason: { code: 'runCancelledScan' } }
-      report.reason = { code: 'runCancelledScan' }
-      return report
-    }
-    if (batchTargets.length > 1) {
-      setProgress({ phase: 'installing', index: batchTargets.length, total, name: '', line: '', startedAt: progress?.startedAt ?? Date.now() })
-      writeLog('installingBatch', [batchTargets.length, batchTargets.map((item) => item.name).join('、')])
-      // 慢装提示按整轮计时：合并后一个 pnpm 进程跑完所有包，没有逐包边界，
-      // 再按包各报一次只会刷屏。
-      const batchSlow = setTimeout(() => {
-        writeLog('installTimeoutBatch', [batchTargets.length, Math.round(INSTALL_SLOW_MS / 60000)])
-      }, INSTALL_SLOW_MS)
-      batchSlow.unref?.()
-      let batchOutcomes = null
-      try {
-        batchOutcomes = await installBatch(runner, profileName, profileDir, batchTargets, settings.registry, settings)
-      } finally {
-        clearTimeout(batchSlow)
-      }
-      if (batchOutcomes !== null) {
-        batchDone = true
-        for (const outcome of batchOutcomes) {
-          const update = ordered.find((item) => item.name === outcome.name)
-          if (update === undefined) continue
-          const policy = outcome.policy ?? null
-          report.installed.push(outcome)
-          writeLog('install', [update.name, update.target, outcome.ok === true, outcome.detail ?? ''])
-          if (outcome.cancelled === true) {
-            report.cancelled = (report.cancelled ?? 0) + 1
-            writeLog('runCancelledInstall', [update.name, outcome.ok === true])
-          }
-          if (outcome.ok) {
-            clearFailure(update.name, update.target)
-            appendHistory({
-              at: new Date().toISOString(),
-              name: update.name,
-              from: update.current,
-              to: update.target,
-              tag: update.tag,
-              profile: profileName,
-              rolledBack: false,
-            })
-          } else if (outcome.cancelled === true) {
-            // 取消导致未装上：已记取消，不记失败抑制。
-          } else if (outcome.vanished === true) {
-            writeLog('vanishedBlocked', [update.name, outcome.restored === true])
-            report.blocked.push({
-              name: update.name,
-              target: update.target,
-              need: '',
-              dsh: '',
-              from: outcome.restored === true ? 'restored' : 'broken',
-            })
-            if (outcome.restored !== true) {
-              report.status = 'failed'
-              report.reason = { code: 'vanishedBroken', args: [update.name] }
-            }
-          } else if (policy !== null) {
-            // 包太新：不是故障。记下门槛时刻，到点之前不再重试。
-            writeLog('installTooNew', [update.name, update.target, policy.readyAt ?? ''])
-            noteFailure(update.name, update.target, policy.readyAt ?? '')
-            // 同逐包路径：把 pnpm 改脏的 pin 与锁文件还原回去。
-            // 但这一批里若已经有包装成功了，就不能整份还原——那会把成功者的
-            // pin 也退回旧版，而 node_modules 里已是新版本，两边对不上。
-            // pnpm 对多个包是一次事务，全失败时整份还原是安全的。
-            if (!report.installed.some((row) => row.ok === true)) restoreManifests(profileDir, report.snapshot)
-            report.skipped.push({
-              name: update.name,
-              current: update.current,
-              target: update.target,
-              why: { code: 'tooNew', args: [String(policy.readyAt ?? '').slice(0, 16).replace('T', ' ')] },
-            })
-          } else {
-            noteFailure(update.name, update.target)
-          }
-        }
-      }
-    }
-    if (!batchDone) for (let i = 0; i < ordered.length; i += 1) {
-      if (cancelRequested) break
-      const update = ordered[i]
-      // 每装一个之前更新一次进度；日志也写一行，日志卡片里能看到同样的话。
-      setProgress({ phase: 'installing', index: i + 1, total, name: update.name, line: '', startedAt: Date.now() })
-      writeLog('installing', [i + 1, total, update.name])
-      // 慢装提示：到点就报，不等整个命令结束。pnpm 的网络重试会把 WARN
-      // 攒到结束才吐出来，中途必须有个「还在跑、已经跑了多久」的锚点。
-      const startedAt = Date.now()
-      const slowTimer = setTimeout(() => {
-        writeLog('installTimeout', [update.name, Math.round(INSTALL_SLOW_MS / 60000)])
-      }, INSTALL_SLOW_MS)
-      slowTimer.unref?.()
-      let outcome
-      try {
-        outcome = await installOne(runner, profileName, profileDir, update.name, update.target, settings.registry, settings)
-      } finally {
-        clearTimeout(slowTimer)
-      }
+    // 合并安装中「已落定」的结果（装成、取消、目录忙、策略拒绝、vanished）先入账；
+    // 因依赖冲突/锁竞争/元数据缓存失败而没装上的项不记抑制，拆成单包重试后再定。
+    const doneInBatch = new Set()
+    const recordOutcome = (update, outcome) => {
+      if (update === undefined || outcome === undefined || outcome === null) return
       report.installed.push(outcome)
       writeLog('install', [update.name, update.target, outcome.ok === true, outcome.detail ?? ''])
       if (outcome.cancelled === true) {
@@ -4824,11 +4779,13 @@ async function applyUpdates(ctxRef, report, settings, runner, profileDir, profil
           profile: profileName,
           rolledBack: false,
         })
-      } else if (outcome.cancelled === true) {
-        // 取消后没能装好：已记录取消，不计失败抑制。
-      } else if (outcome.vanished === true) {
-        // 包被卸掉了：这是最严重的一类失败，抑制没有意义（抑制的是「这个版本装不上」，
-        // 而这里的问题是本该在盘上的包没了）。已恢复就照常记录，没恢复就标出来。
+        return
+      }
+      if (outcome.cancelled === true) {
+        // 取消导致未装上：已记取消，不记失败抑制。
+        return
+      }
+      if (outcome.vanished === true) {
         writeLog('vanishedBlocked', [update.name, outcome.restored === true])
         report.blocked.push({
           name: update.name,
@@ -4841,29 +4798,98 @@ async function applyUpdates(ctxRef, report, settings, runner, profileDir, profil
           report.status = 'failed'
           report.reason = { code: 'vanishedBroken', args: [update.name] }
         }
-      } else if (outcome.busy === true) {
+        return
+      }
+      if (outcome.busy === true) {
         // 目录被别的进程占着：这一轮跳过，不记失败（记了会白白抑制一整个版本）。
         writeLog('skippedBusy', [update.name])
         report.skipped.push({ name: update.name, current: update.current, target: update.target, why: { code: 'skippedBusy', args: [1] } })
-      } else if (outcome.policy !== undefined && outcome.policy !== null) {
+        return
+      }
+      const policy = outcome.policy ?? null
+      if (policy !== null) {
         // 包太新：不是故障，是「还没到时候」。记下 pnpm 给的门槛时刻，
         // 到点之前不再重试——但不能按「失败 + 抑制时长」记，那会把时间算错。
-        writeLog('installTooNew', [update.name, update.target, outcome.policy.readyAt ?? ''])
-        noteFailure(update.name, update.target, outcome.policy.readyAt ?? '')
-        // 策略拒绝时 pnpm 已经把 pin 与锁文件改脏了，必须还原，否则这个 profile
-        // 之后任何 pnpm 操作都会失败（0.9.15 就是被这样挡住的）。
-        // 但同一轮里已经装成功的包不能跟着退回：它们的 pin 必须留在新版，
-        // 否则清单说旧版、磁盘是新版，下次 pnpm 会因为锁文件不一致直接失败。
+        writeLog('installTooNew', [update.name, update.target, policy.readyAt ?? ''])
+        noteFailure(update.name, update.target, policy.readyAt ?? '')
+        // 只有本轮还没任何包成功时才整份还原 manifest，避免把已成功包的 pin 退回旧版。
         if (!report.installed.some((row) => row.ok === true)) restoreManifests(profileDir, report.snapshot)
         report.skipped.push({
           name: update.name,
           current: update.current,
           target: update.target,
-          why: { code: 'tooNew', args: [String(outcome.policy.readyAt ?? '').slice(0, 16).replace('T', ' ')] },
+          why: { code: 'tooNew', args: [String(policy.readyAt ?? '').slice(0, 16).replace('T', ' ')] },
         })
-      } else {
-        // 记下失败，下一轮跳过这个版本，而不是每轮都撞一次同样的墙。
-        noteFailure(update.name, update.target)
+        return
+      }
+      // 单包也失败了才按「这个版本装不上」记失败抑制，并在 skipped 里写明原因与详情。
+      noteFailure(update.name, update.target)
+      report.skipped.push({
+        name: update.name,
+        current: update.current,
+        target: update.target,
+        why: { code: 'installFailed', args: [oneLine(outcome.detail ?? '', 200) || '?'] },
+      })
+    }
+    // 先试一次合并安装：多个包合成一条 pnpm 命令，依赖树只解析一次。
+    // 返回 null（单包、有自身、目录被占）就退回下面的逐包路径，行为与旧版一致。
+    const batchTargets = ordered.map((update) => ({ name: update.name, version: update.target }))
+    let batchDone = false
+    if (batchTargets.length > 1 && cancelRequested) {
+      report.status = 'cancelled'
+      report.reload = { status: 'skipped', reason: { code: 'runCancelledScan' } }
+      report.reason = { code: 'runCancelledScan' }
+      return report
+    }
+    if (batchTargets.length > 1) {
+      setProgress({ phase: 'installing', index: batchTargets.length, total, name: '', line: '', startedAt: progress?.startedAt ?? Date.now() })
+      writeLog('installingBatch', [batchTargets.length, batchTargets.map((item) => item.name).join('、')])
+      const batchSlow = setTimeout(() => {
+        writeLog('installTimeoutBatch', [batchTargets.length, Math.round(INSTALL_SLOW_MS / 60000)])
+      }, INSTALL_SLOW_MS)
+      batchSlow.unref?.()
+      let batchOutcomes = null
+      try {
+        batchOutcomes = await installBatch(runner, profileName, profileDir, batchTargets, settings.registry, settings)
+      } finally {
+        clearTimeout(batchSlow)
+      }
+      if (batchOutcomes !== null) {
+        const { retryNames, settledOutcomes } = planBatchFallback(batchOutcomes, cancelRequested)
+        for (const outcome of settledOutcomes) {
+          if (outcome.ok === true) doneInBatch.add(outcome.name)
+        }
+        if (retryNames.length > 0) {
+          // 合并安装失败不等于每个包都装不上（例如只一个包有依赖冲突），拆开逐个再试。
+          writeLog('batchRetryFailed', [batchOutcomes.filter((item) => item.ok !== true).length, retryNames.join('、')])
+        } else {
+          batchDone = true
+        }
+        for (const outcome of settledOutcomes) {
+          recordOutcome(ordered.find((item) => item.name === outcome.name), outcome)
+        }
+      }
+    }
+    if (!batchDone) {
+      const pending = doneInBatch.size > 0 ? ordered.filter((update) => !doneInBatch.has(update.name)) : ordered
+      for (let i = 0; i < pending.length; i += 1) {
+        if (cancelRequested) break
+        const update = pending[i]
+        // 每装一个之前更新一次进度；日志也写一行，日志卡片里能看到同样的话。
+        setProgress({ phase: 'installing', index: doneInBatch.size + i + 1, total, name: update.name, line: '', startedAt: Date.now() })
+        writeLog('installing', [doneInBatch.size + i + 1, total, update.name])
+        const startedAt = Date.now()
+        const slowTimer = setTimeout(() => {
+          writeLog('installTimeout', [update.name, Math.round(INSTALL_SLOW_MS / 60000)])
+        }, INSTALL_SLOW_MS)
+        slowTimer.unref?.()
+        let outcome
+        try {
+          outcome = await installOne(runner, profileName, profileDir, update.name, update.target, settings.registry, settings)
+        } finally {
+          clearTimeout(slowTimer)
+        }
+        recordOutcome(update, outcome)
       }
     }
     const cancelledDuringInstall = cancelRequested === true
@@ -6787,6 +6813,13 @@ function settingsSnapshot(config, ctxRef, lang) {
       lagged: Array.isArray(lastRun.lagged) ? lastRun.lagged : [],
       blocked: Array.isArray(lastRun.blocked) ? lastRun.blocked : [],
       deferred: Array.isArray(lastRun.deferred) ? lastRun.deferred : [],
+      skipped: (Array.isArray(lastRun.skipped) ? lastRun.skipped : []).map((item) => ({
+        name: item.name,
+        current: item.current ?? '',
+        target: item.target ?? '',
+        code: item.why?.code ?? '',
+        why: item.why ? renderReason(item.why, lang) : '',
+      })),
       reload: lastRun.reload,
       reloadInactive: lastRun.reloadInactive ?? null,
       snapshot: lastRun.snapshot ?? '',
@@ -7219,6 +7252,16 @@ function registerRoutes(scope, ctxRef) {
           sendJson(res, outcome.ok === true ? 200 : 409, { ...outcome, repair: state })
           return
         }
+        if (suffix === '/failures/retry') {
+          // 清除失败抑制（保留 load! 加载失败黑名单），让用户能立即重试被误伤的版本。
+          const body = await readBody(req)
+          const names = Array.isArray(body?.names) ? body.names.filter((item) => typeof item === 'string' && item !== '') : null
+          const removed = clearSuppressedFailures(names)
+          if (removed > 0) invalidateScanCache()
+          writeLog('failuresRetry', [removed, names && names.length > 0 ? names.join('、') : '*'])
+          sendJson(res, 200, { ok: true, removed })
+          return
+        }
         if (suffix === '/run') {
           const body = await readBody(req)
           const mode = body?.mode === 'check' ? 'check' : 'update'
@@ -7267,7 +7310,7 @@ function registerRoutes(scope, ctxRef) {
   }
 }
 
-export { snapshotPackageRows, collectDataFiles, dataOwnerOf, dataHome, cleanBackupRoot, versionSnapshotRoot, backupRoot, exportsRoot, exportVersionSnapshot, deleteVersionSnapshot, deletePackageBackup, importVersionSnapshot, createVersionSnapshot, listVersionSnapshots, restoreVersionSnapshot, versionSnapshotFile, dataNameKeys, dataFilesOf, aupdateHome, restoreManifests, splitAnswers, policyRejectionOf, installBatch, installOne, compareVersions, satisfiesRange, dshRequirementOf, dshRequirementOk, upgradeVerdict, pickRollbackTarget, readHistory, historyPath, distTagFor, cliRunner, dependencyList, installedVersion, registryTags, hotApply, runCycle, settingsOf, readOverrides, writeOverrides, takeProfileLock, releaseProfileLock, sessionAgeMinutes, activityReasons, settingsSnapshot, snapshotProfile, snapshotRoot, pruneSnapshots, nextDelayMinutes, readLogTail, logPath, pruneAll, pruneHistory, pruneLog, conflictsOf, conflictKey, applyConflictIgnore, healthOf, backupPackage, listBackups, pidAlive, looksLikeManager, toolNamesOf, pruneBackupsByAge, repositoryOf, extractVersionNotes, releaseNotesOf, admitRequest, activationFailureOf, fastFetchEnv, buildApprovalOf, cancelActiveRun, runOnce, planManifestRepair, scanLegacyRemote, buildRepairPlan, getRepairState, repairAll, beginRepair, rollbackRepair, verifyRepairActivation, repairSerializeManifest, repairRoot, repairStatusText, repairOutcomeText, parseVersion }
+export { snapshotPackageRows, collectDataFiles, dataOwnerOf, dataHome, cleanBackupRoot, versionSnapshotRoot, backupRoot, exportsRoot, exportVersionSnapshot, deleteVersionSnapshot, deletePackageBackup, importVersionSnapshot, createVersionSnapshot, listVersionSnapshots, restoreVersionSnapshot, versionSnapshotFile, dataNameKeys, dataFilesOf, aupdateHome, restoreManifests, splitAnswers, policyRejectionOf, installBatch, installOne, compareVersions, satisfiesRange, dshRequirementOf, dshRequirementOk, upgradeVerdict, pickRollbackTarget, readHistory, historyPath, distTagFor, cliRunner, dependencyList, installedVersion, registryTags, hotApply, runCycle, settingsOf, readOverrides, writeOverrides, takeProfileLock, releaseProfileLock, sessionAgeMinutes, activityReasons, settingsSnapshot, snapshotProfile, snapshotRoot, pruneSnapshots, nextDelayMinutes, readLogTail, logPath, pruneAll, pruneHistory, pruneLog, conflictsOf, conflictKey, applyConflictIgnore, healthOf, backupPackage, listBackups, pidAlive, looksLikeManager, toolNamesOf, pruneBackupsByAge, repositoryOf, extractVersionNotes, releaseNotesOf, admitRequest, activationFailureOf, fastFetchEnv, buildApprovalOf, cancelActiveRun, runOnce, planBatchFallback, clearSuppressedFailures, planManifestRepair, scanLegacyRemote, buildRepairPlan, getRepairState, repairAll, beginRepair, rollbackRepair, verifyRepairActivation, repairSerializeManifest, repairRoot, repairStatusText, repairOutcomeText, parseVersion }
 
 export function apply(ctx, config) {
   const ctxRef = { ctx, config }

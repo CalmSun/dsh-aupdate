@@ -90,6 +90,7 @@ A successful install clears the record.
 
 | Setting | Default | Meaning |
 |---|---|---|
+| Batch install & failure backoff | Tries a combined install for multiple packages first; failed items without a final outcome fall back to per-package retries before being recorded for backoff. Backed-off versions appear in the Last run card with a one-click "Clear backoff & retry" action (`/failures/retry`, preserving `load!` load-failure blacklist entries) |
 | `exclude` | `[]` | Never update these; whatever is listed stays out of auto-updates |
 | `allowMajor` | `true` | When off, stay within the same major version |
 | `allowPrerelease` | `false` | When off, skip prereleases; the `next` tag is unaffected |
