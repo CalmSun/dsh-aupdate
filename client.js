@@ -275,6 +275,11 @@ window.__ModuleLoader__.load({
         managerUnavailable: '宿主没有暴露这个服务，安装仍走 dsh plugin 通道',
         versionsBadClearDone: '已清除记录，可以重试这一版',
         versionsDeferred: '本轮限量，还有 {n} 个排到下一轮',
+        supTitle: '以下 {n} 个版本因上次安装失败被抑制跳过',
+        supStatHint: '{n} 个因抑制跳过',
+        supRetryOne: '重试',
+        supRetryAll: '清除抑制并重试',
+        supRetrying: '正在重试…',
         versionsCheckInstall: '检查并安装',
         versionsCheckOnly: '只检查',
         versionsUpgradeAll: '一键升级',
@@ -662,6 +667,11 @@ window.__ModuleLoader__.load({
         managerUnavailable: 'The host does not expose this service; installing still uses the dsh plugin channel',
         versionsBadClearDone: 'Record cleared; this version can be retried',
         versionsDeferred: 'Capped this cycle; {n} left for the next round',
+        supTitle: '{n} version(s) skipped due to failure backoff from a previous install',
+        supStatHint: '{n} skipped by backoff',
+        supRetryOne: 'Retry',
+        supRetryAll: 'Clear backoff & retry',
+        supRetrying: 'Retrying…',
         versionsCheckInstall: 'Check and install',
         versionsCheckOnly: 'Check only',
         versionsUpgradeAll: 'Upgrade all',
@@ -2567,6 +2577,15 @@ window.__ModuleLoader__.load({
       const attention = Array.isArray(props.attention) ? props.attention : []
       const progress = props.state?.progress
       const [cancelling, setCancelling] = useState(false)
+      const [supBusy, setSupBusy] = useState(false)
+      const skippedRows = (Array.isArray(last?.skipped) ? last.skipped : [])
+        .filter((row) => row !== null && typeof row === 'object' && typeof row.name === 'string' && row.name !== '')
+      const doRetrySup = async (names) => {
+        if (supBusy || typeof props.onRetrySuppressed !== 'function') return
+        setSupBusy(true)
+        try { await props.onRetrySuppressed(names) } catch {}
+        setSupBusy(false)
+      }
       const [nowTick, setNowTick] = useState(0)
       const running = props.state?.running === true || props.state?.cancelRequested === true
       useEffect(() => {
@@ -2609,7 +2628,7 @@ window.__ModuleLoader__.load({
           stat('at', T.lastChecked, formatWhen(last?.at) || '—',
             last === null || last === undefined ? T.never : relativeWhen(last?.at) || ''),
           stat('up', T.versionsUpgradable, String(updates.length),
-            updates.length > 0 ? updates[0].name + (updates.length > 1 ? ' …' : '') : T.upToDate),
+            updates.length > 0 ? updates[0].name + (updates.length > 1 ? ' …' : '') : (skippedRows.length > 0 ? T.supStatHint.replace('{n}', String(skippedRows.length)) : T.upToDate)),
           stat('done', T.lastUpdated, String(applied), T.updatedHint),
           stat('bad', T.versionsAttention, String(attention.length), attention.length > 0 ? attention[0].name : ''),
         ),
@@ -2672,6 +2691,36 @@ window.__ModuleLoader__.load({
         // 的数字凭空少了几个，只能去翻日志。
         (Array.isArray(last?.deferred) && last.deferred.length > 0)
           ? h('p', { className: S.hint }, T.versionsDeferred.replace('{n}', String(last.deferred.length)))
+          : null,
+        skippedRows.length > 0
+          ? h('div', { className: 'dsh-au-callout warn', role: 'status', style: { flexDirection: 'column', alignItems: 'stretch', gap: '8px' } },
+              h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' } },
+                h('strong', null, T.supTitle.replace('{n}', String(skippedRows.length))),
+                typeof props.onRetrySuppressed === 'function'
+                  ? h('button', {
+                      type: 'button',
+                      className: S.btn,
+                      disabled: running || supBusy || props.busy === true,
+                      onClick: () => void doRetrySup(skippedRows.map((row) => row.name)),
+                    }, supBusy ? T.supRetrying : T.supRetryAll)
+                  : null,
+              ),
+              h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+                skippedRows.map((row, index) => h('div', { key: row.name + ':' + index, className: 'dsh-au-line' },
+                  h('span', { className: S.pkgName, title: row.name }, row.name),
+                  row.current !== '' || row.target !== '' ? h('span', { className: S.pkgVer }, (row.current || '?') + ' → ' + (row.target || '?')) : null,
+                  row.why ? h('span', { className: S.hint }, row.why) : null,
+                  typeof props.onRetrySuppressed === 'function'
+                    ? h('button', {
+                        type: 'button',
+                        className: S.btn,
+                        disabled: running || supBusy || props.busy === true,
+                        onClick: () => void doRetrySup([row.name]),
+                      }, T.supRetryOne)
+                    : null,
+                )),
+              ),
+            )
           : null,
         updates.length > 0
           ? h('div', { className: S.scrollList },
@@ -4268,6 +4317,21 @@ window.__ModuleLoader__.load({
         await reload()
       }, [busy, post, reload])
 
+      const retrySuppressed = useCallback(async (names) => {
+        if (busy !== '') return
+        setBusy('cycle')
+        setHint('')
+        const list = Array.isArray(names) && names.length > 0 ? names : []
+        const clearRes = await post('failures/retry', list.length > 0 ? { names: list } : {})
+        if (!clearRes.ok) setHint(T.versionsFail)
+        else {
+          // fresh=true 绕过查询缓存；force=true 保证「只检查」时若开着自动安装也按主按钮语义执行。
+          await post('run', { mode: autoApply ? 'update' : 'check', names: list, fresh: true, force: true })
+        }
+        setBusy('')
+        await reload()
+      }, [busy, post, reload, autoApply])
+
       const chooseSource = useCallback(async (mode) => {
         await post('state', { registryMode: mode })
         await reload()
@@ -4341,7 +4405,7 @@ window.__ModuleLoader__.load({
           loadError ? h('p', { className: S.err }, loadError) : null,
         ),
         // 现状跟在工具条后面：操作之后紧接着就是它的结果，顺序和人的动作一致。
-        h(LastRunCard, { state: state, attention: attention, busy: busy !== '' }),
+        h(LastRunCard, { state: state, attention: attention, busy: busy !== '', onRetrySuppressed: retrySuppressed }),
         // 注册表：预设三档 + 自定义，每行能单独测。
         showSources
           ? h('div', { className: S.card },
